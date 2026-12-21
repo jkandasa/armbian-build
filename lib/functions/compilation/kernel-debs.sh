@@ -130,6 +130,15 @@ function create_kernel_deb() {
 	# display_alert "Running callback" "callback: ${callback_function}" "debug"
 	"${callback_function}" "${@}"
 
+	call_extension_method "post_kernel_deb_callback" <<- 'POST_KERNEL_DEB_CALLBACK'
+		*amend a kernel package after its callback filled it*
+		Called once for each kernel package, before `dpkg-deb` builds it.
+		- `${artifact_deb_id}`: the package id, e.g. `linux-image`, `linux-dtb`, `linux-headers`
+		- `${package_name}`: its Debian package name
+		- `${package_directory}`: the package tree; `${package_DEBIAN_dir}/control` is its control file
+		Implementations are part of the kernel artifact version.
+	POST_KERNEL_DEB_CALLBACK
+
 	run_host_command_logged chown -R root:root "${package_directory}" # Fix ownership and permissions
 	run_host_command_logged chmod -R go-w "${package_directory}"      # Fix ownership and permissions
 	run_host_command_logged chmod -R a+rX "${package_directory}"      # in case we are in a restrictive umask environment like 0077
@@ -681,6 +690,16 @@ function kernel_package_callback_linux_headers() {
 			if [[ -f include/generated/.armbian-build.tar.gz ]]; then
 				tar -C . -xzf include/generated/.armbian-build.tar.gz
 				rm -f include/generated/.armbian-build.tar.gz
+			fi
+
+			# The build host gcc may know -fmin-function-alignment (gcc 14+) while the target gcc does not.
+			# Drop the probe results then, so out-of-tree modules fall back to -falign-functions and no __cold.
+			if [[ -f include/config/auto.conf ]] && grep -q '^CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT=y' include/config/auto.conf; then
+				if ! echo 'int x;' | gcc -fmin-function-alignment=4 -x c -c -o /dev/null - 2> /dev/null; then
+					echo "Target gcc lacks -fmin-function-alignment; disabling CONFIG_CC_HAS_MIN_FUNCTION_ALIGNMENT."
+					sed -i -E '/^CONFIG_CC_HAS_(MIN|SANE)_FUNCTION_ALIGNMENT=/d' include/config/auto.conf
+					sed -i -E '/define CONFIG_CC_HAS_(MIN|SANE)_FUNCTION_ALIGNMENT /d' include/generated/autoconf.h
+				fi
 			fi
 		EOT_POSTINST_FINISH
 
