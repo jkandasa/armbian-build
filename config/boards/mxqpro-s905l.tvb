@@ -1,0 +1,60 @@
+# MXQ Pro TV box, Amlogic S905L, quad Cortex-A53, 1 GiB LPDDR3, 8 GB eMMC
+BOARD_NAME="MXQ Pro S905L"
+BOARD_VENDOR="mxq"
+BOARDFAMILY="meson-gxl"
+BOARD_MAINTAINER=""
+INTRODUCED="2026"
+BOOTCONFIG="mxqpro_defconfig"
+BOOT_FDT_FILE="amlogic/meson-gxl-s905l-mxqpro.dtb"
+KERNEL_TARGET="oldlts,current,edge"
+KERNEL_TEST_TARGET="current"
+SERIALCON="ttyAML0"
+PACKAGE_LIST_BOARD="ir-keytable" # Reads and changes remote control keys
+# The stock U-Boot reads only FAT.
+BOOTFS_TYPE="fat"
+# The stock bootloader sets the CPU clock to 1.2 GHz.
+CPUMIN="500000"
+CPUMAX="1200000"
+# Official meson64 packages omit this board tree. Hold the board packages.
+BSPFREEZE="${BSPFREEZE:-yes}"
+BOOTBRANCH_BOARD="tag:v2026.01"
+BOOTPATCHDIR="v2026.01"
+# Change this value when bootloader.img changes.
+UBOOT_HASH_EXTRA="mxqpro-s905l-fip-1"
+
+enable_extension "gxlimg"
+
+function post_family_config__use_repacked_fip() {
+	# u-boot.bin is the full eMMC bootloader. u-boot.ext is U-Boot only, for the stock U-Boot to start.
+	declare -g UBOOT_TARGET_MAP="u-boot.bin;;u-boot.bin raw-u-boot.bin:u-boot.ext"
+	unset write_uboot_platform
+
+	function write_uboot_platform() {
+		dd if="$1/u-boot.bin" of="$2" bs=512 seek=1 conv=fsync,notrunc 2>&1
+	}
+}
+
+function post_uboot_custom_postprocess__repack_vendor_fip_with_mainline_uboot() {
+	gxlimg_repack_fip_with_new_uboot \
+		"${SRC}/packages/blobs/amlogic/mxqpro/bootloader.img" \
+		gxl
+}
+
+# The box starts the eMMC bootloader first. These files let the stock U-Boot start this image from SD or USB.
+function post_write_uboot_platform__add_stock_uboot_scripts() {
+	display_alert "${BOARD}" "Adding stock U-Boot scripts to /boot" "info"
+	declare script
+	run_host_command_logged cp -v "${UBOOT_CHROOT_DIR}/u-boot.ext" "${MOUNT}/boot/u-boot.ext"
+	for script in s905_autoscript aml_autoscript; do
+		run_host_command_logged mkimage -C none -A arm -T script \
+			-d "${SRC}/packages/blobs/amlogic/mxqpro/${script}.cmd" "${MOUNT}/boot/${script}"
+	done
+}
+
+function post_family_tweaks_bsp__mxqpro_lan_led() {
+	display_alert "${BOARD}" "Installing the Ethernet LED rule" "info"
+	mkdir -p "${destination}/etc/udev/rules.d"
+	cat <<- 'EOF' > "${destination}/etc/udev/rules.d/60-mxqpro-lan-led.rules"
+		ACTION=="add", SUBSYSTEM=="net", DRIVERS=="meson8b-dwmac", RUN{builtin}+="kmod load ledtrig-netdev", RUN+="/bin/sh -c 'echo netdev > /sys/class/leds/lan/trigger; echo $name > /sys/class/leds/lan/device_name; echo 1 > /sys/class/leds/lan/link; echo 1 > /sys/class/leds/lan/tx; echo 1 > /sys/class/leds/lan/rx'"
+	EOF
+}
