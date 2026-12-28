@@ -32,14 +32,17 @@ fi
 display_alert "$BOARD" "applying mainline configuration for $BOARD / $BRANCH" "info"
 declare -g BOOT_SCENARIO="tpl-blob-atf-mainline" # Mainline ATF
 
+# The segment LCD is not in the (upstream) board DT; it's an Armbian overlay. The vendor DT has it inline.
+[[ "${BRANCH}" != vendor* ]] && declare -g DEFAULT_OVERLAYS="mekotronics-r58x-pro-lcd"
+
 function post_family_config__meko_r58x_pro_use_mainline_uboot() {
 	display_alert "$BOARD" "mainline u-boot overrides for $BOARD / $BRANCH" "info"
 
 	declare -g BOOTCONFIG="mekotronics-r58x-pro-rk3588_defconfig" # mainline
 	declare -g BOOTDELAY=1
 	declare -g BOOTSOURCE="https://github.com/u-boot/u-boot.git"
-	declare -g BOOTBRANCH="tag:v2026.10"
-	declare -g BOOTPATCHDIR="v2026.10"
+	declare -g BOOTBRANCH="tag:v2027.01-rc5"
+	declare -g BOOTPATCHDIR="v2027.01"
 	declare -g BOOTDIR="u-boot-${BOARD}"
 
 	declare -g UBOOT_TARGET_MAP="BL31=bl31.elf ROCKCHIP_TPL=${RKBIN_DIR}/${DDR_BLOB};;u-boot-rockchip.bin"
@@ -48,8 +51,6 @@ function post_family_config__meko_r58x_pro_use_mainline_uboot() {
 	function write_uboot_platform() {
 		dd "if=$1/u-boot-rockchip.bin" "of=$2" bs=32k seek=1 conv=notrunc status=none
 	}
-
-	declare -g PLYMOUTH="no" # Disable plymouth as that only causes more confusion
 }
 
 # "rockchip-common: boot NVMe, SATA, USB, then eMMC last before PXE"
@@ -63,25 +64,13 @@ function pre_config_uboot_target__meko_r58x_pro_patch_rockchip_common_boot_order
 	regular_git diff -u include/configs/rockchip-common.h || true
 }
 
-function pre_config_uboot_target__meko_r58x_pro_patch_uboot_dtsi_for_ums() {
-	display_alert "u-boot for ${BOARD}" "u-boot: add to u-boot dtsi for UMS" "info" # avoid a patch, just append to the dtsi file
-	# Create the meko-r58x-pro u-boot dtsi file with stuff for enabling gadget/otg/peripheral mode
-	cat <<- EOD >> arch/arm/dts/rk3588-mekotronics-r58x-pro-u-boot.dtsi
-		#include "rk3588-generic-u-boot.dtsi"
-		&u2phy0 { status = "okay"; };
-		&u2phy0_otg { status = "okay"; };
-		&usbdp_phy0 { status = "okay"; };
-		&usb_host0_xhci { dr_mode = "peripheral";  maximum-speed = "high-speed";  status = "okay"; };
-	EOD
-}
-
 function post_config_uboot_target__extra_configs_for_meko_r58x_pro_mainline_environment_in_spi() {
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable board-specific configs" "info"
 	run_host_command_logged scripts/config --enable CONFIG_CMD_MISC
 
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable preboot & flash user LED in preboot" "info"
 	run_host_command_logged scripts/config --enable CONFIG_USE_PREBOOT
-	run_host_command_logged scripts/config --set-str CONFIG_PREBOOT "'led WIFI on; sleep 0.1; led LAN on; sleep 0.1; led PWR on; sleep 0.1; led WIFI off; sleep 0.1; led LAN off; sleep 0.1;'" # double quotes required due to run_host_command_logged's quirks
+	run_host_command_logged scripts/config --set-str CONFIG_PREBOOT "'led green:wlan on; sleep 0.1; led green:lan on; sleep 0.1; led blue:power on; sleep 0.1; led green:wlan off; sleep 0.1; led green:lan off; sleep 0.1;'" # double quotes required due to run_host_command_logged's quirks
 
 	display_alert "u-boot for ${BOARD}/${BRANCH}" "u-boot: enable EFI debugging commands" "info"
 	run_host_command_logged scripts/config --enable CMD_EFIDEBUG
@@ -137,10 +126,10 @@ function post_family_tweaks_bsp__meko_r58x_pro_lcd_clock_add_systemd_service() {
 	cat <<- 'LCD_CLOCK_SYSTEMD_SERVICE' > "$destination"/lib/systemd/system/lcd-clock.service
 		[Unit]
 		Description=Update segment LCD clock display
-		ConditionPathExists=/sys/devices/platform/lcd_vk2c21/display
+		ConditionPathExistsGlob=/sys/bus/platform/drivers/lcd-vk2c21/*/display
 		[Service]
 		Type=oneshot
-		ExecStart=bash -c 'echo " $(date +%%H)-$(date +%%M) " > /sys/devices/platform/lcd_vk2c21/display'
+		ExecStart=bash -c 'for d in /sys/bus/platform/drivers/lcd-vk2c21/*/display; do echo " $(date +%%H)-$(date +%%M) " > "$d"; done'
 	LCD_CLOCK_SYSTEMD_SERVICE
 
 	cat <<- 'LCD_CLOCK_SYSTEMD_TIMER' > "$destination"/lib/systemd/system/lcd-clock.timer
@@ -157,9 +146,41 @@ function post_family_tweaks_bsp__meko_r58x_pro_lcd_clock_add_systemd_service() {
 	return 0
 }
 
+# udev marks every platform sound card SOUND_FORM_FACTOR=internal, so PipeWire/PulseAudio show all of them as "Built-in Audio".
+# Name the mainline (edge/bleedingedge) cards after their ports instead; ID_PATH comes from the DT node names.
+function post_family_tweaks_bsp__meko_r58x_pro_sound_card_names() {
+	[[ "${BRANCH}" == *edge ]] || return 0
+	display_alert "${BOARD}" "adding sound card names udev rule to BSP" "info"
+	: "${destination:?destination is not set}"
+
+	mkdir -p "${destination}"/etc/udev/rules.d
+	cat <<- 'SOUND_CARD_NAMES_UDEV_RULES' > "${destination}"/etc/udev/rules.d/90-mekotronics-r58x-pro-sound-names.rules
+		# Mekotronics R58X-Pro: name the sound cards after their ports.
+		# udev marks every platform sound card SOUND_FORM_FACTOR=internal, so
+		# PipeWire/PulseAudio show all of them as "Built-in Audio".
+		SUBSYSTEM!="sound", GOTO="r58x_pro_sound_end"
+		KERNEL!="card*", GOTO="r58x_pro_sound_end"
+		ENV{ID_PATH}=="platform-hdmi0-sound", ENV{SOUND_FORM_FACTOR}="tv", ENV{ID_MODEL_FROM_DATABASE}="HDMI Out"
+		ENV{ID_PATH}=="platform-dp1-sound", ENV{SOUND_FORM_FACTOR}="tv", ENV{ID_MODEL_FROM_DATABASE}="DisplayPort Out"
+		ENV{ID_PATH}=="platform-dp0-sound", ENV{SOUND_FORM_FACTOR}="tv", ENV{ID_MODEL_FROM_DATABASE}="USB-C DisplayPort Out"
+		ENV{ID_PATH}=="platform-hdmi-receiver-sound", ENV{SOUND_FORM_FACTOR}="", ENV{ID_MODEL_FROM_DATABASE}="HDMI In"
+		ENV{ID_PATH}=="platform-analog-sound", ENV{SOUND_FORM_FACTOR}="headset", ENV{ID_MODEL_FROM_DATABASE}="Headphones / Mic"
+		LABEL="r58x_pro_sound_end"
+	SOUND_CARD_NAMES_UDEV_RULES
+
+	return 0
+}
+
 # Enable the service created in the BSP above.
 function post_family_tweaks__meko_r58x_pro_lcd_clock_service_in_image() {
 	display_alert "Extension: ${EXTENSION}: ${BOARD}" "LCD clock timer in the image" "info"
 	chroot_sdcard systemctl --no-reload enable "lcd-clock.timer"
 	return 0
+}
+
+# armbian-firmware's qcom/ (~330 MiB: Qualcomm laptop/phone SoCs) is useless here (WiFi/BT is Broadcom): drop it from the image.
+# The next armbian-firmware upgrade puts it back.
+function post_customize_image__meko_r58x_pro_drop_qcom_firmware() {
+	display_alert "$BOARD" "dropping /usr/lib/firmware/qcom from the image" "info"
+	rm -rf "${SDCARD:?}/usr/lib/firmware/qcom"
 }

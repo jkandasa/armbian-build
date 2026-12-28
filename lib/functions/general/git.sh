@@ -50,9 +50,10 @@ function improved_git_fetch() {
 	# --no-auto-maintenance requires a recent git version, not available on focal-like host OSs
 	# git's upload-pack sends a keepalive every 5 seconds while it packs; 30 seconds of silence means the remote is gone.
 	# The runner git proxy (git_cdn) sends nothing until its pack is complete: minutes for a large repository.
+	# With GITPROXY_ADDRESS set, docker.sh sends github.com URLs to that proxy too.
 	declare low_speed_time=30 arg
 	for arg in "$@"; do
-		[[ -n "${GITPROXY_ADDRESS:-}" && "${arg}" == "${GITPROXY_ADDRESS%/}/"* ]] && low_speed_time=900
+		[[ -n "${GITPROXY_ADDRESS:-}" && ("${arg}" == "${GITPROXY_ADDRESS%/}/"* || "${arg}" == https://github.com/*) ]] && low_speed_time=900
 	done
 	improved_git -c http.lowSpeedLimit=1 -c http.lowSpeedTime="${low_speed_time}" fetch "${verbose_params[@]}" --recurse-submodules=no "$@"
 }
@@ -207,7 +208,7 @@ function fetch_from_repo() {
 	declare -a remote_urls=()
 	declare one_url
 	while read -r one_url; do
-		# Mirror first. Keep GitHub as fallback: a slow or cold mirror must not fail the build.
+		# Mirror first, then GitHub. With GITPROXY_ADDRESS, docker.sh sends the GitHub URL through the proxy too.
 		if [[ "${one_url}" == https://github.com/* && "${GITHUB_SOURCE}" != "https://github.com" ]]; then
 			remote_urls+=("${GITHUB_SOURCE}/${one_url#https://github.com/}")
 		fi
@@ -294,6 +295,7 @@ function fetch_from_repo() {
 	fi
 
 	local changed=false
+	local expected_sha1_is_local=no # tag whose GIT_EXPECTED_SHA1 commit is already here: no ls-remote, no fetch
 
 	# get local hash; might fail
 	local local_hash
@@ -313,19 +315,32 @@ function fetch_from_repo() {
 				changed=true
 				;;
 			tag)
-				# One hit resolves both annotated and lightweight tags, and always yields a commit, so it is
-				# directly comparable to local_hash (which is 'git rev-parse @', also a commit). Comparing
-				# against the annotated tag's own sha1 could never match, and thus never cache-hit.
-				declare i
-				read -r remote_hash i <<< "$(git_ls_remote_tag_commit_sha1 "${ref_name}" "${remote_urls[@]}")"
-				# Fetch from the remote that has the tag first; the rest stay as backups.
-				if [[ -n "${i}" ]]; then
-					remote_urls=("${remote_urls[@]:i}" "${remote_urls[@]:0:i}")
-				fi
-				if [[ -z $local_hash || -z $remote_hash || "${local_hash}" != "${remote_hash}" ]]; then
-					changed=true
+				# The caller already resolved the tag to the commit it versioned the build with; if that commit is here,
+				# asking the remote again can't change what gets checked out (the check below forces that very commit
+				# anyway), and a slow remote stalls every build. Check out the expected commit, no fetch.
+				if [[ -n "${GIT_EXPECTED_SHA1:-}" ]] && git cat-file -e "${GIT_EXPECTED_SHA1}^{commit}" 2> /dev/null; then
+					remote_hash="(not queried; expected ${GIT_EXPECTED_SHA1} is local)"
+					if [[ "${local_hash}" == "${GIT_EXPECTED_SHA1}" ]]; then
+						display_alert "Git tag already checked out" "$dir tag:${ref_name} @ ${local_hash}" "cachehit"
+					else
+						changed=true
+					fi
+					expected_sha1_is_local=yes
 				else
-					display_alert "Git tag already checked out" "$dir tag:${ref_name} @ ${local_hash}" "cachehit"
+					# One hit resolves both annotated and lightweight tags, and always yields a commit, so it is
+					# directly comparable to local_hash (which is 'git rev-parse @', also a commit). Comparing
+					# against the annotated tag's own sha1 could never match, and thus never cache-hit.
+					declare i
+					read -r remote_hash i <<< "$(git_ls_remote_tag_commit_sha1 "${ref_name}" "${remote_urls[@]}")"
+					# Fetch from the remote that has the tag first; the rest stay as backups.
+					if [[ -n "${i}" ]]; then
+						remote_urls=("${remote_urls[@]:i}" "${remote_urls[@]:0:i}")
+					fi
+					if [[ -z $local_hash || -z $remote_hash || "${local_hash}" != "${remote_hash}" ]]; then
+						changed=true
+					else
+						display_alert "Git tag already checked out" "$dir tag:${ref_name} @ ${local_hash}" "cachehit"
+					fi
 				fi
 				;;
 			head)
@@ -366,6 +381,9 @@ function fetch_from_repo() {
 		if [[ "${ref_type}" == "commit" ]] && git cat-file -e "${ref_name}^{commit}" &> /dev/null; then
 			display_alert "Commit/sha1 already in local copy, skipping git fetch" "$dir ${ref_name}" "cachehit"
 			checkout_from="${ref_name}"
+		elif [[ "${expected_sha1_is_local}" == "yes" ]]; then
+			display_alert "Tag's expected commit already in local copy, skipping git fetch" "$dir tag:${ref_name} @ ${GIT_EXPECTED_SHA1}" "cachehit"
+			checkout_from="${GIT_EXPECTED_SHA1}"
 		else
 			# remote was updated, fetch and check out updates, but not tags; tags pull their respective commits too, making it a huge fetch.
 			display_alert "Fetching updates from remote repository" "$dir $ref_name"

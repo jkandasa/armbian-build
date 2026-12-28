@@ -15,14 +15,8 @@ function check_and_install_docker_daemon() {
 	if [[ "${1}" == docker && -f /etc/debian_version && -z "$(command -v docker)" ]]; then
 		DOCKER_BINARY="docker-ce"
 
-		# add exception for Ubuntu Focal until Docker provides dedicated binary
 		codename=$(cat /etc/os-release | grep VERSION_CODENAME | cut -d"=" -f2)
 		codeid=$(cat /etc/os-release | grep ^NAME | cut -d"=" -f2 | awk '{print tolower($0)}' | tr -d '"' | awk '{print $1}')
-		[[ "${codename}" == "debbie" ]] && codename="buster" && codeid="debian"
-		[[ "${codename}" == "ulyana" || "${codename}" == "jammy" ]] && codename="focal" && codeid="ubuntu"
-
-		# different binaries for some. TBD. Need to check for all others
-		[[ "${codename}" =~ focal|hirsute ]] && DOCKER_BINARY="docker containerd docker.io"
 
 		display_alert "Docker not installed." "Installing" "Info"
 		sudo bash -c "echo \"deb [arch=$(dpkg --print-architecture)] https://download.docker.com/linux/${codeid} ${codename} stable\" > /etc/apt/sources.list.d/docker.list"
@@ -54,7 +48,7 @@ function get_docker_info_once() {
 		DOCKER_INFO="$({ docker info 2> /dev/null && echo "DOCKER_INFO_OK"; } || true)"
 		declare -g -r DOCKER_INFO="${DOCKER_INFO}" # readonly
 
-		if docker --version | grep -q podman; then
+		if [[ "$(docker --version)" == *podman* ]]; then
 			DOCKER_IS_PODMAN="yes"
 		# when `docker` is a shim to `podman`, it will report its version as "podman version #.#.#"
 		else
@@ -588,6 +582,16 @@ function docker_cli_prepare_launch() {
 		"--env" "OCI_GIT_PATH=${OCI_GIT_PATH:-}"
 	)
 
+	# The git proxy also serves the github.com URLs that are written out in full.
+	# The host does this in ~/.gitconfig, which the container does not see.
+	if [[ -n "${GITPROXY_ADDRESS:-}" ]]; then
+		DOCKER_ARGS+=(
+			"--env" "GIT_CONFIG_COUNT=1"
+			"--env" "GIT_CONFIG_KEY_0=url.${GITPROXY_ADDRESS%/}/.insteadOf"
+			"--env" "GIT_CONFIG_VALUE_0=https://github.com/"
+		)
+	fi
+
 	# Pass in host DNS server so container can resolve hostnames on proxy
 	declare _dns_resolv_file="/etc/resolv.conf"
 	[[ -f "/run/systemd/resolve/resolv.conf" ]] && _dns_resolv_file="/run/systemd/resolve/resolv.conf"
@@ -599,6 +603,10 @@ function docker_cli_prepare_launch() {
 	# DOCKER_PRIVILEGED=no switches to a narrow capability set.
 	if [[ "${DOCKER_PRIVILEGED:-yes}" == "yes" ]]; then
 		DOCKER_ARGS+=("--privileged")
+		# Host kernel modules, so modprobe in the container can load a filesystem module (btrfs, f2fs, xfs).
+		if [[ -d "/lib/modules/$(uname -r)" ]]; then
+			DOCKER_ARGS+=("--mount" "type=bind,source=/lib/modules,target=/lib/modules,readonly")
+		fi
 	else
 		DOCKER_ARGS+=(
 			"--device=/dev/loop-control:/dev/loop-control"

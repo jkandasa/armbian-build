@@ -147,6 +147,7 @@ function armbian_kernel_config__600_enable_ebpf_and_btf_info() {
 			"BPF_JIT" "BPF_JIT_DEFAULT_ON" "FTRACE_SYSCALLS" "PROBE_EVENTS_BTF_ARGS" "BPF_KPROBE_OVERRIDE" # eBPF == on
 			"BPF_UNPRIV_DEFAULT_OFF"
 			"DEBUG_INFO" "DEBUG_INFO_DWARF5" "DEBUG_INFO_BTF" "DEBUG_INFO_BTF_MODULES" # BTF & CO-RE == on
+			"MODULE_ALLOW_BTF_MISMATCH"                                            # Load modules with a mismatched split BTF instead of rejecting them
 		)
 
 		# Extra eBPF-related stuff for eBPF tooling like Tetragon
@@ -185,7 +186,7 @@ function armbian_kernel_config__600_enable_ebpf_and_btf_info() {
 function armbian_kernel_config__enable_zram_support() {
 	opts_y+=("ZSWAP")                    # Enables compressed swap space in memory
 	opts_y+=("ZSWAP_ZPOOL_DEFAULT_ZBUD") # Sets default compression pool for ZSWAP to ZBUD
-	opts_m+=("ZSMALLOC")                 # Enables compressed memory allocator
+	opts_y+=("ZSMALLOC")                 # Compressed memory allocator; built-in, since ZSWAP selects it
 	opts_m+=("ZRAM")                     # Enables in-memory compressed block device
 	opts_y+=("ZRAM_WRITEBACK")           # Allows write-back of compressed ZRAM data to storage
 	opts_y+=("ZRAM_MEMORY_TRACKING")     # Enables tracking of memory usage in ZRAM
@@ -516,6 +517,15 @@ function armbian_kernel_config__enable_various_filesystems() {
 	opts_m+=("EROFS_FS")           # Enhanced Read-Only FS (useful for Docker images)
 }
 
+# Enables dm-crypt for an encrypted root (CRYPTROOT_ENABLE, armbian-install).
+# BLK_DEV_DM is built-in: DM_INIT and a built-in DM_VERITY need it, and =m would downgrade them.
+function armbian_kernel_config__enable_dm_crypt() {
+	opts_y+=("MD")          # Parent menu of the device mapper
+	opts_y+=("BLK_DEV_DM")  # Device mapper core
+	opts_m+=("DM_CRYPT")    # dm-crypt target (cryptsetup, LUKS)
+	opts_y+=("CRYPTO_XTS")  # aes-xts-plain64, the LUKS default cipher mode; built-in, since FS_ENCRYPTION selects it
+}
+
 # Enables SMB/CIFS file sharing as modules: the client and the ksmbd server.
 function armbian_kernel_config__enable_smb_cifs() {
 	opts_y+=("NETWORK_FILESYSTEMS") # Parent menu, off in some minimal configs
@@ -529,6 +539,13 @@ function armbian_kernel_config__enable_smb_cifs() {
 	if linux-version compare "${KERNEL_MAJOR_MINOR}" ge 5.15; then
 		opts_m+=("SMB_SERVER") # ksmbd, in-kernel SMB3 server
 	fi
+}
+
+# Enables Ceph clients as modules: CephFS and RBD block devices.
+function armbian_kernel_config__enable_ceph() {
+	opts_y+=("NETWORK_FILESYSTEMS") # Parent menu, off in some minimal configs
+	opts_m+=("CEPH_FS")             # CephFS client (mount -t ceph)
+	opts_m+=("BLK_DEV_RBD")         # RADOS block device (/dev/rbdX)
 }
 
 # Enables Docker support by configuring a comprehensive set of kernel options required for Docker functionality.
@@ -557,8 +574,7 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_y+=("CGROUPS")               # Enables general cgroup functionality
 	opts_y+=("CPUSETS")               # Enables CPU set support for cgroups
 	# Cryptographic support
-	opts_m+=("CRYPTO")       # Enables cryptographic algorithms support as modules
-	opts_m+=("CRYPTO_AEAD")  # Enables AEAD (Authenticated Encryption with Associated Data) algorithms support
+	opts_y+=("CRYPTO")       # Cryptographic API core; built-in, since ZSWAP needs it
 	opts_m+=("CRYPTO_GCM")   # Enables GCM (Galois/Counter Mode) cipher support
 	opts_m+=("CRYPTO_GHASH") # Enables GHASH algorithm support
 	opts_m+=("CRYPTO_SEQIV") # Enables sequential initialization vector support for cryptographic operations
@@ -601,12 +617,19 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_m+=("OVERLAY_FS") # Enables support for OverlayFS
 	opts_y+=("PID_NS")     # Enables PID (Process ID) namespace support
 	# POSIX messaging
-	opts_y+=("POSIX_MQUEUE")    # Enables POSIX message queues support
-	opts_y+=("PROC_PID_CPUSET") # Enables CPU set control for /proc/{pid}/cpuset
+	opts_y+=("POSIX_MQUEUE") # Enables POSIX message queues support
 	# Keyring and resource management
 	opts_y+=("PERSISTENT_KEYRINGS") # Enables persistent keyring support
 	opts_m+=("RESOURCE_COUNTERS")   # Enables resource counters support in cgroups
-	opts_y+=("RT_GROUP_SCHED")      # Enables real-time group scheduling
+	# Real-time group scheduling. When active, systemd's cgroups get no RT time, so
+	# rtkit cannot give PipeWire real-time priority (audio dropouts). From 6.16, keep it
+	# built but off by default (rt_group_sched=1 turns it on). Before, leave it out.
+	if linux-version compare "${KERNEL_MAJOR_MINOR}" ge 6.16; then
+		opts_y+=("RT_GROUP_SCHED")
+		opts_y+=("RT_GROUP_SCHED_DEFAULT_DISABLED")
+	else
+		opts_n+=("RT_GROUP_SCHED")
+	fi
 	# Security features
 	opts_y+=("SECURITY_APPARMOR") # Enables AppArmor security module support
 	opts_y+=("SECCOMP")           # Enables seccomp (secure computing) support
@@ -620,6 +643,25 @@ function armbian_kernel_config__enable_docker_support() {
 	opts_y+=("XFRM")      # Enables transform (XFRM) framework support
 	opts_m+=("XFRM_ALGO") # Enables cryptographic algorithm support for XFRM
 	opts_m+=("XFRM_USER") # Enables user space XFRM framework support
+}
+
+# Makes AppArmor the active major LSM on all kernels, as in Debian and Ubuntu.
+#
+# Only one exclusive LSM runs: the first one in CONFIG_LSM that is built in.
+# SELinux, Smack and TOMOYO stay built in. Select one at boot with security=<name>.
+# LSMs in the list that the kernel does not build are ignored.
+# tomoyo is left out: it is not exclusive, so listing it also activates it.
+# loadpin is left out: some configs set LOADPIN_ENFORCE, which blocks module loading.
+function armbian_kernel_config__enable_apparmor() {
+	opts_y+=("SECURITY")          # LSM framework, AppArmor depends on it
+	opts_y+=("SECURITY_APPARMOR") # AppArmor
+	# A string option: opts_val loses the quotes. Without .config, only hash it.
+	declare lsm="landlock,lockdown,yama,safesetid,integrity,apparmor,selinux,smack,ipe,bpf"
+	if [[ -f .config ]]; then
+		kernel_config_set_string "LSM" "${lsm}"
+	else
+		kernel_config_modifying_hashes+=("LSM=\"${lsm}\"")
+	fi
 }
 
 # Enables live system access to the kernel configuration via /proc/config.gz.
