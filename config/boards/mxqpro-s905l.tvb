@@ -23,6 +23,7 @@ BOOTPATCHDIR="v2026.01"
 UBOOT_HASH_EXTRA="mxqpro-s905l-fip-1"
 
 enable_extension "gxlimg"
+enable_extension "ssv6051" # SV6051P Wi-Fi
 
 function post_family_config__use_repacked_fip() {
 	# u-boot.bin is the full eMMC bootloader. u-boot.ext is U-Boot only, for the stock U-Boot to start.

@@ -43,7 +43,7 @@ That test used the Armbian `aml-s9xx-box` image with kernel 6.12.40 and the P212
 | IR receiver                | Not tested                     | The driver loads                |
 | LEDs, button               | Not tested                     | Not in the P212 tree            |
 | SD card                    | Not tested                     | Not tested                      |
-| Wi-Fi                      | `SV6051P`, no driver           | The SDIO card is found, no driver |
+| Wi-Fi                      | `SV6051P`, the driver compiles | The SDIO card is found, no driver |
 | Bluetooth                  | The board has no Bluetooth chip | The Broadcom probe times out   |
 
 ## Photos

@@ -9,6 +9,7 @@ Kernel targets are `oldlts`, `current` and `edge`.
 | File                                                               | Role                                  |
 | ------------------------------------------------------------------ | ------------------------------------- |
 | `config/boards/mxqpro-s905l.tvb`                                   | Board entry, boot files, LED rule     |
+| `extensions/ssv6051.sh`                                            | Builds the Wi-Fi driver               |
 | `packages/blobs/amlogic/mxqpro/bootloader.img`                     | Stock bootloader, BL2 and FIP         |
 | `packages/blobs/amlogic/mxqpro/s905_autoscript.cmd`                | Starts `u-boot.ext` from SD or USB    |
 | `packages/blobs/amlogic/mxqpro/aml_autoscript.cmd`                 | Sets the stock U-Boot to look for SD and USB |
@@ -53,6 +54,15 @@ The tree changes these parts:
 
 The tree has no remote key map.
 Set the keys on the board, see [ir-remote.md](ir-remote.md).
+
+## Wi-Fi driver
+
+The extension applies the `ssv6051` driver patch of the `rockchip` kernels.
+Each kernel version uses the patch for the same version.
+The firmware comes from the `armbian-firmware` package.
+That firmware is not the same file as the stock firmware.
+The firmware settings use a 24 MHz crystal, the same as the board.
+The SDIO ID loads the module at boot.
 
 ## Board package
 

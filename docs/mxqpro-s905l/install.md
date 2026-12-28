@@ -155,9 +155,12 @@ cat /sys/firmware/devicetree/base/model; echo
 ls /sys/class/leds
 sudo ir-keytable
 aplay -l
+lsmod | grep ssv6051
+ip link
 ```
 
 The memory is about 1 GiB.
 The model is `MXQ Pro (S905L)`.
 The LED list has `power` and `lan`.
+The module list has `ssv6051`.
 Set the remote keys with [ir-remote.md](ir-remote.md).
