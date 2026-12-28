@@ -7,7 +7,7 @@ Read [changes.md](changes.md) for the source changes.
 Read [install.md](install.md) for install and update steps.
 Read [ir-remote.md](ir-remote.md) to map the remote control keys.
 
-The stock eMMC backup and the boot logs supply the hardware facts.
+The stock eMMC backup, the boot logs and the PCB photos supply the hardware facts.
 The board packages use the official Armbian package names.
 The image freezes them with `apt-mark hold`, see [install.md](install.md).
 
@@ -43,5 +43,19 @@ That test used the Armbian `aml-s9xx-box` image with kernel 6.12.40 and the P212
 | IR receiver                | Not tested                     | The driver loads                |
 | LEDs, button               | Not tested                     | Not in the P212 tree            |
 | SD card                    | Not tested                     | Not tested                      |
-| Wi-Fi                      | The chip is not identified     | The SDIO card is found, no driver |
-| Bluetooth                  | Off                            | The Broadcom probe times out    |
+| Wi-Fi                      | `SV6051P`, no driver           | The SDIO card is found, no driver |
+| Bluetooth                  | The board has no Bluetooth chip | The Broadcom probe times out   |
+
+## Photos
+
+| Photo                                                         | Content                                         |
+| ------------------------------------------------------------- | ----------------------------------------------- |
+| [board-top.jpg](photos/board-top.jpg)                         | Top side                                        |
+| [soc-ram.jpg](photos/soc-ram.jpg)                             | `S905L` SoC and the Biwin RAM                   |
+| [emmc-kingston.jpg](photos/emmc-kingston.jpg)                 | Kingston `EMMC08G-M728` eMMC                    |
+| [wifi-sv6051p.jpg](photos/wifi-sv6051p.jpg)                   | `SV6051P` Wi-Fi chip and its 24 MHz crystal     |
+| [serial-headers.jpg](photos/serial-headers.jpg)               | Serial headers `J300` and `2J1`                 |
+| [ports-ethernet-audio.jpg](photos/ports-ethernet-audio.jpg)   | Ports, Ethernet magnetics and audio amplifier   |
+| [led-ir-pcb-name.jpg](photos/led-ir-pcb-name.jpg)             | PCB name, LED and IR receiver                   |
+
+![Board top](photos/board-top.jpg)

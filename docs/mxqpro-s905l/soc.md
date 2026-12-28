@@ -7,6 +7,18 @@ The model string is `MXQ Pro (S905L)`.
 The compatible string is `mxq,mxqpro`.
 The board follows the Amlogic P212 reference.
 
+## Chip markings
+
+| Part               | Marking              |
+| ------------------ | -------------------- |
+| PCB                | `PAM5LV200A1-4-031117` |
+| SoC                | `S905L`              |
+| RAM                | Biwin `BW52L256M32D1PF` |
+| eMMC               | Kingston `EMMC08G-M728` |
+| Wi-Fi              | iComm `SV6051P`      |
+| Ethernet magnetics | `H16S01`             |
+| Audio amplifier    | `DIO2112H`           |
+
 ## Memory and clocks
 
 The board has 1 GiB LPDDR3, one rank, at 792 MHz.
@@ -63,15 +75,14 @@ Ethernet uses the internal GXL PHY in RMII mode.
 
 ## Wi-Fi and Bluetooth
 
-The chip is not identified.
-Linux finds an SDIO card on `sd_emmc_a`.
-No driver of kernel 6.12.40 loaded for that card.
-The stock image has drivers for about 20 Wi-Fi chips.
-Read the chip marking, or run this command on the board.
+The Wi-Fi chip is an iComm `SV6051P`, 2.4 GHz only.
+The chip is on `sd_emmc_a`.
+The driver uses SDIO ID `3030:3030`.
+The chip has a 24 MHz crystal.
+The stock driver is `ssv6051.ko`.
+The PCB photos show no Bluetooth chip.
 
-```bash
-cat /sys/bus/sdio/devices/*/uevent
-```
+![Wi-Fi chip](photos/wifi-sv6051p.jpg)
 
 ## IR receiver
 
@@ -84,6 +95,17 @@ Read [ir-remote.md](ir-remote.md) for the key codes.
 The debug UART is `uart_AO`.
 The speed is 115200 baud.
 Linux uses the name `ttyAML0`.
+The PCB has two headers with serial labels.
+No test shows which header carries `uart_AO`.
+
+| Header | Labels           |
+| ------ | ---------------- |
+| `J300` | `TX RX GND`      |
+| `2J1`  | `GND RX TX 3.3V` |
+
+Do not connect the `3.3V` pin.
+
+![Serial headers](photos/serial-headers.jpg)
 
 ## Stock eMMC layout
 

@@ -49,7 +49,7 @@ The tree changes these parts:
 - 1 GiB memory
 - eMMC at 50 MHz DDR, no HS200
 - the power LED, the network LED and the button
-- `uart_A` off, because the Broadcom Bluetooth node does not match the chip
+- `uart_A` off, because the board has no Bluetooth chip
 
 The tree has no remote key map.
 Set the keys on the board, see [ir-remote.md](ir-remote.md).

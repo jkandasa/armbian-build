@@ -155,7 +155,6 @@ cat /sys/firmware/devicetree/base/model; echo
 ls /sys/class/leds
 sudo ir-keytable
 aplay -l
-cat /sys/bus/sdio/devices/*/uevent
 ```
 
 The memory is about 1 GiB.
