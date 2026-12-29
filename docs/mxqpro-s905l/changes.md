@@ -9,6 +9,9 @@ Kernel targets are `oldlts`, `current` and `edge`.
 | File                                                               | Role                                  |
 | ------------------------------------------------------------------ | ------------------------------------- |
 | `config/boards/mxqpro-s905l.tvb`                                   | Board entry, boot files, LED rule     |
+| `config/kernel/linux-mxqpro-s905l-oldlts.config`                   | Kernel 6.18 configuration             |
+| `config/kernel/linux-mxqpro-s905l-current.config`                  | Kernel 7.3 configuration              |
+| `config/kernel/linux-mxqpro-s905l-edge.config`                     | Kernel 7.4 configuration              |
 | `extensions/ssv6051.sh`                                            | Builds the Wi-Fi driver               |
 | `packages/blobs/amlogic/mxqpro/bootloader.img`                     | Stock bootloader, BL2 and FIP         |
 | `packages/blobs/amlogic/mxqpro/s905_autoscript.cmd`                | Starts `u-boot.ext` from SD or USB    |
@@ -63,6 +66,41 @@ The firmware comes from the `armbian-firmware` package.
 That firmware is not the same file as the stock firmware.
 The firmware settings use a 24 MHz crystal, the same as the board.
 The SDIO ID loads the module at boot.
+
+## Small image
+
+The board has its own kernel configuration.
+The shared `meson64` configuration sets about 4200 modules.
+The board configuration sets about 1000 modules.
+
+The configuration keeps these drivers:
+
+- all drivers for the devices in the board tree
+- USB storage, network, Wi-Fi, Bluetooth, serial, audio and webcam devices
+- the common network, container and file system features
+
+The configuration removes these drivers:
+
+- PCIe, ACPI, Xen and KVM
+- TV tuners and video capture sticks
+- sensors, sound chips, panels and touchscreens of other boards
+- CAN, NFC and other field buses
+- uncommon file systems
+
+The board file also sets these values:
+
+| Setting           | Value                  | Result                                              |
+| ----------------- | ---------------------- | --------------------------------------------------- |
+| `KERNEL_BTF`      | `no`                   | No debug info. BPF tools that need BTF do not work. |
+| `EXTRAWIFI`       | `no`                   | No Wi-Fi drivers from outside the kernel, except `ssv6051` |
+| `BOOTSIZE`        | `256`                  | `/boot` is 256 MiB, not 1024 MiB                    |
+| `PACKAGE_LIST_RM` | `armbian-firstrun-gui` | No first-run wizard, `git` or fonts                 |
+
+The image has 4 MiB of firmware, not 561 MiB.
+The file `/etc/dpkg/dpkg.cfg.d/mxqpro-firmware` lists the firmware to keep.
+To get all firmware, delete that file and install `armbian-firmware` again.
+
+To add a driver, set the option in the configuration file of the kernel branch.
 
 ## Board package
 

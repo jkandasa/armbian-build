@@ -12,6 +12,10 @@ SERIALCON="ttyAML0"
 PACKAGE_LIST_BOARD="ir-keytable" # Reads and changes remote control keys
 # The stock U-Boot reads only FAT.
 BOOTFS_TYPE="fat"
+BOOTSIZE="256" # The default is 1024 MiB. The files use less than 140 MiB.
+KERNEL_BTF="no" # No debug info, for a shorter build
+PACKAGE_LIST_RM="armbian-firstrun-gui" # The standard first login sets up the image
+EXTRAWIFI="no" # The kernel has the USB Wi-Fi drivers. The ssv6051 extension adds the onboard one.
 # The stock bootloader sets the CPU clock to 1.2 GHz.
 CPUMIN="500000"
 CPUMAX="1200000"
@@ -24,6 +28,31 @@ UBOOT_HASH_EXTRA="mxqpro-s905l-fip-1"
 
 enable_extension "gxlimg"
 enable_extension "ssv6051" # SV6051P Wi-Fi
+
+# The shared meson64 configuration has about 4200 modules. This one has about 1000.
+function post_family_config__mxqpro_kernel_config() {
+	declare -g LINUXCONFIG="linux-mxqpro-s905l-${BRANCH}"
+}
+
+# Unpack only the firmware for this board and for common USB adapters. The full package uses 561 MiB.
+function post_install_kernel_debs__mxqpro_small_firmware() {
+	display_alert "${BOARD}" "Limiting the firmware files" "info"
+	mkdir -p "${SDCARD}/etc/dpkg/dpkg.cfg.d"
+	cat <<- 'EOF' > "${SDCARD}/etc/dpkg/dpkg.cfg.d/mxqpro-firmware"
+		path-exclude=/lib/firmware/*
+		path-include=/lib/firmware/mediatek
+		path-include=/lib/firmware/mediatek/mt76*
+		path-include=/lib/firmware/meson/*
+		path-include=/lib/firmware/mt76*
+		path-include=/lib/firmware/rt2*
+		path-include=/lib/firmware/rt73*
+		path-include=/lib/firmware/rtl_bt/*
+		path-include=/lib/firmware/rtl_nic/*
+		path-include=/lib/firmware/rtlwifi/*
+		path-include=/lib/firmware/rtw88/*
+		path-include=/lib/firmware/ssv6051*
+	EOF
+}
 
 function post_family_config__use_repacked_fip() {
 	# u-boot.bin is the full eMMC bootloader. u-boot.ext is U-Boot only, for the stock U-Boot to start.
