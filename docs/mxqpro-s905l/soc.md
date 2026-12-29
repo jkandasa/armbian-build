@@ -58,6 +58,8 @@ The eMMC runs at 50 MHz DDR. HS200 fails with error -74.
 
 The box starts the bootloader on the eMMC.
 The stock U-Boot then looks for `s905_autoscript` on SD, and then on USB.
+The stock U-Boot looks for `emmc_autoscript` on the eMMC last.
+The 2025 eMMC backup already has these settings.
 
 | Part of the stock bootloader | eMMC offset | Size      |
 | ---------------------------- | ----------- | --------- |

@@ -62,6 +62,22 @@ Log in as `root`.
 The initial password is `1234`.
 Connect the debug UART at 115200 baud to see the boot log.
 
+## If the mainline U-Boot does not start
+
+Use the U-Boot of the Armbian `aml-s9xx-box` board for a test.
+That U-Boot started this box in July 2025.
+Run these commands on the host, in the build directory.
+Set the mount point of the first SD card partition.
+
+```bash
+boot=/run/media/$USER/armbi_boot
+cp "$boot/u-boot.ext" u-boot.ext.mxqpro
+cp config/optional/boards/aml-s9xx-box/_packages/bsp-cli/boot/u-boot-s905x-s912 "$boot/u-boot.ext"
+sync
+```
+
+If the box then starts Linux, the fault is in the board U-Boot.
+
 ## Back up the eMMC
 
 Start the box from the SD card.
@@ -75,8 +91,72 @@ sudo dd if=/dev/mmcblkX bs=4M status=progress | gzip > /mnt/usb/mxqpro-s905l-emm
 
 ## Install to the eMMC
 
+This procedure erases Android.
+The procedure keeps the stock bootloader and its settings.
+The first 1000 MiB of the eMMC stay unused for that reason.
+
+1. Start the box from the SD card.
+2. Make the eMMC backup.
+3. Open a root shell with `sudo -i`.
+4. Find the eMMC with `lsblk`. Set its name.
+
+```bash
+EMMC=/dev/mmcblkX
+```
+
+5. Do these checks.
+
+```bash
+ls ${EMMC}boot0
+findmnt -no SOURCE /
+dd if=$EMMC bs=1M skip=628 count=8 status=none | grep -ac start_emmc_autoscript
+```
+
+The first command must show the eMMC boot area.
+The second command must not show the eMMC.
+The third command must show a number larger than 0.
+If the third command shows 0, start the box again with the button held.
+That start runs `aml_autoscript`, which adds the settings.
+
+6. Make the partitions and the file systems.
+
+```bash
+printf 'label: dos\nstart=1000MiB, size=256MiB, type=c\nstart=1256MiB, type=83\n' | sfdisk --wipe never $EMMC
+mkfs.vfat -F 32 ${EMMC}p1
+mkfs.ext4 -F ${EMMC}p2
+```
+
+7. Copy the system.
+
+```bash
+mkdir -p /mnt/emmc
+mount ${EMMC}p2 /mnt/emmc
+rsync -aAXHx / /mnt/emmc/
+mount ${EMMC}p1 /mnt/emmc/boot
+rsync -rt /boot/ /mnt/emmc/boot/
+```
+
+8. Set the new file system IDs.
+
+```bash
+sed -i "s/$(findmnt -no UUID /)/$(blkid -s UUID -o value ${EMMC}p2)/; s/$(findmnt -no UUID /boot)/$(blkid -s UUID -o value ${EMMC}p1)/" /mnt/emmc/etc/fstab /mnt/emmc/boot/armbianEnv.txt
+cat /mnt/emmc/etc/fstab /mnt/emmc/boot/armbianEnv.txt
+umount /mnt/emmc/boot /mnt/emmc
+poweroff
+```
+
+9. Remove the SD card.
+10. Apply the power.
+
+Do not use the bootloader option of `armbian-install`.
+That option replaces the stock bootloader.
+
+## Replace the stock bootloader
+
+This procedure is optional.
 This procedure erases the eMMC and replaces the stock bootloader.
 A bad write can stop the boot.
+No test of this procedure is complete.
 
 1. Start the box from the SD card.
 2. Copy the image file to the box.

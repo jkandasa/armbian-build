@@ -70,12 +70,12 @@ function post_uboot_custom_postprocess__repack_vendor_fip_with_mainline_uboot() 
 		gxl
 }
 
-# The box starts the eMMC bootloader first. These files let the stock U-Boot start this image from SD or USB.
+# The box starts the eMMC bootloader first. These files let the stock U-Boot start this image from SD, USB or eMMC.
 function post_write_uboot_platform__add_stock_uboot_scripts() {
 	display_alert "${BOARD}" "Adding stock U-Boot scripts to /boot" "info"
 	declare script
 	run_host_command_logged cp -v "${UBOOT_CHROOT_DIR}/u-boot.ext" "${MOUNT}/boot/u-boot.ext"
-	for script in s905_autoscript aml_autoscript; do
+	for script in s905_autoscript emmc_autoscript aml_autoscript; do
 		run_host_command_logged mkimage -C none -A arm -T script \
 			-d "${SRC}/packages/blobs/amlogic/mxqpro/${script}.cmd" "${MOUNT}/boot/${script}"
 	done

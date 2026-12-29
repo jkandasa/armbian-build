@@ -15,7 +15,8 @@ Kernel targets are `oldlts`, `current` and `edge`.
 | `extensions/ssv6051.sh`                                            | Builds the Wi-Fi driver               |
 | `packages/blobs/amlogic/mxqpro/bootloader.img`                     | Stock bootloader, BL2 and FIP         |
 | `packages/blobs/amlogic/mxqpro/s905_autoscript.cmd`                | Starts `u-boot.ext` from SD or USB    |
-| `packages/blobs/amlogic/mxqpro/aml_autoscript.cmd`                 | Sets the stock U-Boot to look for SD and USB |
+| `packages/blobs/amlogic/mxqpro/emmc_autoscript.cmd`                | Starts `u-boot.ext` from the eMMC     |
+| `packages/blobs/amlogic/mxqpro/aml_autoscript.cmd`                 | Sets the stock U-Boot to look for SD, USB and eMMC |
 | `patch/u-boot/v2026.01/board_mxqpro-s905l/add-board-mxqpro.patch`  | U-Boot defconfig and board tree       |
 | `patch/kernel/archive/meson64-6.18/dt/meson-gxl-s905l-mxqpro.dts`  | Kernel 6.18 board tree                |
 | `patch/kernel/archive/meson64-7.3/dt/meson-gxl-s905l-mxqpro.dts`   | Kernel 7.3 board tree                 |
