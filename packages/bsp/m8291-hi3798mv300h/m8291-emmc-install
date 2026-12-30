@@ -1,0 +1,146 @@
+#!/bin/bash
+# Installs the running Armbian system to the M8291 eMMC in place of Android.
+# In the first 210 MiB, only the start command and the old Android start files change.
+# Run with --help for the options.
+set -euo pipefail
+
+START_MIB=210 BOOT_MIB=161 RESERVE_MIB=300
+PARTS="blkdevparts=mmcblk0:1M(fastboot),512K(bootargs),512K(bootargsbak),20M(recovery),2M(deviceinfo),8M(securestore),8M(baseparam),8M(pqparam),2M(dtbo),10M(logo),10M(logobak),20M(fastplay),20M(recoverybak),60M(boot),20M(misc),20M(trustedcore),1700M(system)ro,796M(cache),400M(vendor)ro,800M(backup),50M(private),-(userdata)"
+HERE="$(dirname "$(readlink -f "$0")")"
+TARGET="" SOURCE=/ VERSION="$(uname -r)" EMMC=no AUTOSTART=yes EXCLUDES=()
+fail() { echo "ERROR: $*" >&2; exit 1; }
+usage() {
+	cat << 'EOT'
+Installs the running Armbian system to the M8291 eMMC in place of Android.
+This erases the Android system and all its data. Android cannot start after that.
+The bootloader stays unchanged. Only its start command changes:
+the box starts from an SD card, and without a card it starts from the eMMC.
+
+Usage: m8291-emmc-install --emmc [--exclude <path>]... [--no-autostart]
+       m8291-emmc-install --image <file> [--source <folder>] [--version <version>]
+
+Options:
+  --emmc               Install to the eMMC. The script asks before it erases data.
+  --exclude <path>     Do not copy this path. You can use this option more than once.
+  --no-autostart       Keep the start command and the old Android start files.
+  -h, --help           Show this help.
+
+Test options:
+  --image <file>       Install to a copy of the eMMC. The script does not ask.
+  --source <folder>    Copy the system from this folder. Default: /
+  --version <version>  Kernel version to start. Default: the running kernel.
+
+Example:
+  sudo m8291-emmc-install --emmc --exclude /root/videos
+EOT
+}
+
+while (($#)); do
+	case "$1" in
+		-h | --help) usage; exit 0 ;;
+		--image | --source | --version | --exclude) [[ -n "${2:-}" ]] || fail "$1 needs a value" ;;&
+		--no-autostart) AUTOSTART=no ;;
+		--emmc) EMMC=yes TARGET=/dev/mmcblk0 ;;
+		--image) TARGET="$2"; shift ;;
+		--source) SOURCE="$2"; shift ;;
+		--version) VERSION="$2"; shift ;;
+		--exclude) EXCLUDES+=("$2"); shift ;;
+		*) fail "unknown option $1. Use --help" ;;
+	esac
+	shift
+done
+[[ ${EUID} == 0 ]] || fail "run as root"
+[[ -n "${TARGET}" ]] || fail "give --emmc or --image <file>. Use --help"
+for tool in python3 rsync mkfs.ext4 losetup mkimage sha256sum; do command -v "${tool}" > /dev/null || fail "${tool} is missing"; done
+
+if [[ "${EMMC}" == yes ]]; then
+	[[ "$(cat /sys/block/mmcblk0/device/type)" == MMC ]] || fail "mmcblk0 is not an eMMC"
+	[[ "$(findmnt -n -o SOURCE /)" != /dev/mmcblk* ]] || fail "the system runs from the eMMC"
+	! grep -q '^/dev/mmcblk0' /proc/mounts || fail "the eMMC is mounted"
+	size="$(blockdev --getsize64 "${TARGET}")"
+else
+	[[ -f "${TARGET}" ]] || fail "${TARGET} is not a file"
+	size="$(stat -c %s "${TARGET}")"
+fi
+
+# Stop if the layout is not the known layout.
+[[ "$(head -c 4 "${TARGET}" | od -An -tx1 | tr -d ' ')" == fe3f00ea ]] || fail "no known bootloader at the start"
+dd if="${TARGET}" bs=1M skip=1 count=1 status=none | tr '\0' '\n' | grep -aF -- "${PARTS}" > /dev/null || fail "the partition list is different"
+((size == 7474249728)) || fail "the eMMC size is different: ${size}"
+
+used_mib="$(du -xsm --exclude=/proc --exclude=/sys "${EXCLUDES[@]/#/--exclude=}" "${SOURCE}" | cut -f1)"
+boot_mib="$(du -sm "${SOURCE%/}/boot" | cut -f1)"
+room_mib=$((size / 1048576 - START_MIB - BOOT_MIB))
+echo "eMMC size:                    $((size / 1048576)) MiB"
+echo "Bootloader areas:             ${START_MIB} MiB (stay unchanged)"
+echo "Armbian boot area:            ${BOOT_MIB} MiB"
+echo "Space for the Armbian system: ${room_mib} MiB"
+echo "Needed, with reserve:         $((used_mib + boot_mib + RESERVE_MIB)) MiB"
+((used_mib + boot_mib + RESERVE_MIB <= room_mib)) || fail "not enough space. Use --exclude, for example --exclude /root/videos"
+
+echo "This erases Android and all its data in ${TARGET}. The bootloader stays unchanged."
+if [[ "${EMMC}" == yes ]]; then
+	read -r -p "Type ERASE ANDROID to continue: " answer
+	[[ "${answer}" == "ERASE ANDROID" ]] || fail "stopped, nothing changed"
+fi
+
+protected_hash() { dd if="${TARGET}" bs=1M count="${START_MIB}" status=none | sha256sum; }
+mnt="$(mktemp -d)"; loops=()
+cleanup() {
+	set +e
+	mountpoint -q "${mnt}" && umount "${mnt}"
+	rmdir "${mnt}"
+	for l in "${loops[@]}"; do losetup -d "${l}"; done
+	[[ "${EMMC}" == yes ]] && echo 1 > /sys/block/mmcblk0/force_ro
+}
+trap cleanup EXIT
+
+echo "Reading the protected area ..."
+before="$(protected_hash)"
+[[ "${EMMC}" == yes ]] && echo 0 > /sys/block/mmcblk0/force_ro
+
+# Each loop device covers its own area only. Writes outside of it are not possible.
+boot_loop="$(losetup --show -f -o $((START_MIB << 20)) --sizelimit $((BOOT_MIB << 20)) "${TARGET}")"; loops+=("${boot_loop}")
+root_start=$(((START_MIB + BOOT_MIB) << 20))
+root_loop="$(losetup --show -f -o "${root_start}" --sizelimit $((size - root_start)) "${TARGET}")"; loops+=("${root_loop}")
+[[ "$(blockdev --getsize64 "${root_loop}")" == $((size - root_start)) ]] || fail "wrong size of the root area"
+
+dd if=/dev/zero of="${boot_loop}" bs=8K count=1 conv=fsync status=none
+mkfs.ext4 -q -F -L armbi_emmc -m 1 "${root_loop}"
+uuid="$(blkid -s UUID -o value "${root_loop}")"
+mount "${root_loop}" "${mnt}"
+
+echo "Copying the system ..."
+rsync -aHAXx --exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' --exclude='/run/*' --exclude='/tmp/*' \
+	--exclude='/mnt/*' --exclude='/media/*' --exclude='/lost+found' --exclude='/boot/*' "${EXCLUDES[@]/#/--exclude=}" \
+	"${SOURCE%/}/" "${mnt}/"
+# /boot is a FAT file system on the card and a folder on the eMMC.
+rsync -rt --exclude='/Image' --exclude='/uInitrd' --exclude='/boot.scr' "${SOURCE%/}/boot/" "${mnt}/boot/"
+[[ -L "${mnt}/boot/dtb" || ! -d "${mnt}/boot/dtb" ]] || mv "${mnt}/boot/dtb" "${mnt}/boot/dtb-${VERSION}"
+ln -sfn "dtb-${VERSION}" "${mnt}/boot/dtb"
+ln -sfn "vmlinuz-${VERSION}" "${mnt}/boot/Image"
+
+# The mount options are the same as on the card. /boot has no own file system.
+sed -i -E '/^[^#[:space:]]+[[:space:]]+\/(boot)?[[:space:]]/d' "${mnt}/etc/fstab"
+echo "UUID=${uuid} / ext4 defaults,errors=remount-ro,commit=120 0 1" >> "${mnt}/etc/fstab"
+install -m 755 "${HERE}"/m8291-emmc-{install,boot-update,autostart} "${mnt}/usr/local/sbin/"
+mkdir -p "${mnt}/etc/initramfs/post-update.d"
+printf '#!/bin/sh\nexec /usr/local/sbin/m8291-emmc-boot-update "$1"\n' > "${mnt}/etc/initramfs/post-update.d/zz-m8291-emmc"
+chmod 755 "${mnt}/etc/initramfs/post-update.d/zz-m8291-emmc"
+
+ROOT="${mnt}" AREA="${boot_loop}" ROOT_UUID="${uuid}" "${HERE}/m8291-emmc-boot-update" "${VERSION}"
+sync; umount "${mnt}"
+e2fsck -fn "${root_loop}" > /dev/null || fail "the new file system has errors"
+
+echo "Checking the protected area ..."
+[[ "$(protected_hash)" == "${before}" ]] || fail "THE PROTECTED AREA CHANGED. Do not power off. Restore the backup first."
+echo "The protected area did not change."
+if [[ "${AUTOSTART}" == yes ]]; then
+	if [[ "${EMMC}" == yes ]]; then autostart=(--emmc); else autostart=(--image "${TARGET}"); fi
+	"${HERE}/m8291-emmc-autostart" "${autostart[@]}" --erase-android
+	echo "Done. Remove the card and restart the box."
+	exit 0
+fi
+echo "Done. The start command is not changed. To set it: m8291-emmc-autostart --emmc"
+echo "Test in the bootloader, without a saved change:"
+printf '  mmc read 0 0x100000 0x%x 0x10; source 0x100000\n' $((START_MIB * 2048))

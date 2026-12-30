@@ -1,0 +1,176 @@
+#!/usr/bin/python3 -I
+# Sets the start command of the M8291 bootloader. Run with --help for the options.
+import argparse
+import hashlib
+import os
+import struct
+import sys
+import zlib
+
+DISK = "/dev/mmcblk0"
+LOCK = "/sys/block/mmcblk0/force_ro"
+MIB = 1 << 20
+ENV_START, ENV_SIZE = MIB, 0x10000
+BOOT_START_MIB, SCRIPT_SIZE = 210, 0x2000
+# Android start files: name, start in MiB, size in MiB. The bootloader can write to other areas, keep them.
+ANDROID = (("recovery", 2, 20), ("dtbo", 48, 2), ("recoverybak", 90, 20), ("boot", 110, 60))
+COMMAND = (
+    "mw.l 0x100000 0 10; usb start; fatload usb 0:1 0x100000 boot.scr; source 0x100000; "
+    f"mmc read 0 0x100000 {BOOT_START_MIB * 2048:#x} {SCRIPT_SIZE // 512:#x}; source 0x100000"
+).encode()
+
+
+def fail(text):
+    sys.exit(f"ERROR: {text}")
+
+
+def read(fd, start, size):
+    data = os.pread(fd, size, start)
+    if len(data) != size:
+        fail("cannot read the eMMC")
+    return data
+
+
+def read_settings(fd):
+    data = read(fd, ENV_START, ENV_SIZE)
+    if struct.unpack("<I", data[:4])[0] != zlib.crc32(data[4:]):
+        fail("the bootloader settings have a wrong checksum")
+    items = data[4:].split(b"\0\0", 1)[0].split(b"\0")
+    if sum(item.startswith(b"bootcmd=") for item in items) != 1:
+        fail("no start command in the bootloader settings")
+    return items
+
+
+def check_installation(fd):
+    data = read(fd, BOOT_START_MIB * MIB, SCRIPT_SIZE)
+    head = struct.unpack(">7I", data[:28])
+    size = head[3]
+    good = head[0] == 0x27051956 and 0 < size <= SCRIPT_SIZE - 64
+    good = good and zlib.crc32(data[:4] + bytes(4) + data[8:64]) == head[1]
+    if not good or zlib.crc32(data[64:64 + size]) != head[6]:
+        fail("no Armbian on the eMMC. Run m8291-emmc-install first")
+
+
+def android_blocks():
+    return [number for _, start, size in ANDROID for number in range(start, start + size)]
+
+
+def hash_of_the_rest(fd):
+    """Hash of the data before the Armbian area, without the settings and the Android start files."""
+    digest = hashlib.sha256(read(fd, 0, ENV_START))
+    digest.update(read(fd, ENV_START + ENV_SIZE, MIB - ENV_SIZE))
+    skip = set(android_blocks())
+    for number in range(2, BOOT_START_MIB):
+        if number not in skip:
+            digest.update(read(fd, number * MIB, MIB))
+    return digest.digest()
+
+
+def drop_cache(fd):
+    os.fsync(fd)
+    os.posix_fadvise(fd, 0, BOOT_START_MIB * MIB, os.POSIX_FADV_DONTNEED)
+
+
+def set_lock(value):
+    with open(LOCK, "w") as file:
+        file.write(value)
+
+
+def write_settings(path, items):
+    data = b"\0".join(items) + b"\0\0"
+    if len(data) > ENV_SIZE - 4:
+        fail("the settings are too large")
+    data = data.ljust(ENV_SIZE - 4, b"\0")
+    data = struct.pack("<I", zlib.crc32(data)) + data
+    fd = os.open(path, os.O_RDWR)
+    try:
+        before = hash_of_the_rest(fd)
+        if os.pwrite(fd, data, ENV_START) != ENV_SIZE:
+            fail("the write is not complete. Do not power off. Run the tool again")
+        drop_cache(fd)
+        if read(fd, ENV_START, ENV_SIZE) != data:
+            fail("the new settings are wrong. Do not power off. Run the tool again")
+        if hash_of_the_rest(fd) != before:
+            fail("THE PROTECTED AREA CHANGED. Do not power off. Restore the backup first")
+    finally:
+        os.close(fd)
+
+
+def erase_android(path):
+    fd = os.open(path, os.O_RDWR)
+    try:
+        before = hash_of_the_rest(fd)
+        settings = read(fd, ENV_START, ENV_SIZE)
+        empty = bytes(MIB)
+        for number in android_blocks():
+            if not 2 <= number < BOOT_START_MIB:
+                fail("wrong position")
+            if read(fd, number * MIB, MIB) != empty and os.pwrite(fd, empty, number * MIB) != MIB:
+                fail("the write is not complete. Run the tool again")
+        drop_cache(fd)
+        if any(read(fd, number * MIB, MIB) != empty for number in android_blocks()):
+            fail("the Android start files are not empty. Run the tool again")
+        if hash_of_the_rest(fd) != before or read(fd, ENV_START, ENV_SIZE) != settings:
+            fail("THE PROTECTED AREA CHANGED. Do not power off. Restore the backup first")
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Sets the start command of the M8291 bootloader. "
+        "The box then starts from an SD card. Without a card, it starts from the eMMC. "
+        "All other settings and the bootloader stay unchanged.",
+        epilog="m8291-emmc-install runs this tool. Example: sudo m8291-emmc-autostart --show")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--emmc", action="store_true", help="set the start command on the eMMC")
+    target.add_argument("--show", action="store_true", help="show the start command on the eMMC, change nothing")
+    target.add_argument("--image", metavar="<file>", help="test: set the start command in a copy of the eMMC")
+    parser.add_argument("--erase-android", action="store_true",
+                        help="erase also the old Android start files: " + ", ".join(name for name, _, _ in ANDROID))
+    args = parser.parse_args()
+    if args.show and args.erase_android:
+        parser.error("--show changes nothing")
+    if os.geteuid() != 0:
+        fail("run as root")
+    path = args.image or DISK
+    if args.image and not os.path.isfile(path):
+        fail(f"{path} is not a file")
+
+    fd = os.open(path, os.O_RDONLY)
+    items = read_settings(fd)
+    position = next(i for i, item in enumerate(items) if item.startswith(b"bootcmd="))
+    old = items[position][len(b"bootcmd="):]
+    if args.show:
+        print(old.decode("ascii", "replace"))
+        print("Automatic start from the eMMC:", "yes" if old == COMMAND else "no")
+        return
+    check_installation(fd)
+    os.close(fd)
+    if old == COMMAND and not args.erase_android:
+        print("The start command is already correct. Nothing changed.")
+        return
+
+    items[position] = b"bootcmd=" + COMMAND
+    lock = None
+    if args.emmc:
+        with open(LOCK) as file:
+            lock = file.read().strip()
+        set_lock("0")
+    try:
+        if old == COMMAND:
+            print("The start command is already correct.")
+        else:
+            print("Old start command:", old.decode("ascii", "replace"))
+            write_settings(path, items)
+            print("New start command:", COMMAND.decode())
+        if args.erase_android:
+            erase_android(path)
+            print("The old Android start files are erased.")
+    finally:
+        if lock == "1":
+            set_lock("1")
+    print("The box starts from an SD card. Without a card, it starts from the eMMC.")
+
+
+main()

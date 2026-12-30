@@ -1,0 +1,21 @@
+# Stock remote 5da0
+[[protocols]]
+name = "m8291-5da0"
+protocol = "nec"
+variant = "necx"
+[protocols.scancodes]
+0xa05d11 = "KEY_UP" # key up
+0xa05d12 = "KEY_DOWN" # key down
+0xa05d14 = "KEY_RIGHT" # key right
+0xa05d13 = "KEY_LEFT" # key left
+0xa05d15 = "KEY_OK" # key ok
+0xa05d40 = "KEY_BACK" # Back
+0xa05d44 = "KEY_MENU" # menu
+0xa05d0b = "KEY_POWER" # Power
+0xa05d1f = "KEY_HOME" # Home
+0xa05d1e = "KEY_VOLUMEUP" # volume up
+0xa05d41 = "KEY_VOLUMEDOWN" # volume down
+0xa05d0a = "KEY_MUTE" # mute
+0xa05d4c = "KEY_PLAYPAUSE" # playpause
+0xa05d4f = "KEY_FN_S" # mouse
+0xa05d4b = "KEY_SETUP" # set

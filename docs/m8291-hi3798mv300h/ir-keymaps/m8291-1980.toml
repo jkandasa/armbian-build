@@ -1,0 +1,35 @@
+# Stock remote 1980
+[[protocols]]
+name = "m8291-1980"
+protocol = "nec"
+variant = "necx"
+[protocols.scancodes]
+0x801917 = "KEY_UP" # key up
+0x801916 = "KEY_DOWN" # key down
+0x801951 = "KEY_RIGHT" # key right
+0x80194f = "KEY_LEFT" # key left
+0x801950 = "KEY_OK" # key ok
+0x801918 = "KEY_BACK" # Back
+0x801941 = "KEY_MENU"
+0x801910 = "KEY_POWER"
+0x80191f = "KEY_HOME"
+0x80191d = "KEY_VOLUMEUP"
+0x80191c = "KEY_VOLUMEDOWN"
+0x801908 = "KEY_MUTE"
+0x801954 = "KEY_1"
+0x80191b = "KEY_2"
+0x801915 = "KEY_3"
+0x801952 = "KEY_4"
+0x801912 = "KEY_5"
+0x801911 = "KEY_6"
+0x80194c = "KEY_7"
+0x80190e = "KEY_8"
+0x80190d = "KEY_9"
+0x80190c = "KEY_0"
+0x80191e = "KEY_FN_2"
+0x80191a = "KEY_FN_S"
+0x801942 = "KEY_SETUP"
+0x80190b = "KEY_BACKSPACE"
+0x801948 = "KEY_PLAYPAUSE"
+0x80194a = "KEY_PAGEDOWN"
+0x80194b = "KEY_PAGEUP"

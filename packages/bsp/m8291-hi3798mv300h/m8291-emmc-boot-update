@@ -1,0 +1,115 @@
+#!/bin/bash
+# Writes the kernel, initrd and boot script to the boot area of the eMMC.
+# Run with --help for the options.
+# The kernel settings come from the "setenv bootargs" line in /boot/boot.cmd.
+# The boot area has two slots. The active slot stays unchanged until the new slot is complete.
+set -euo pipefail
+
+AREA_START_MIB=210 AREA_MIB=161 SLOT_MIB=80
+ROOT="${ROOT:-}"
+BOOT="${ROOT}/boot"
+fail() { echo "ERROR: $*" >&2; exit 1; }
+usage() {
+	cat << 'EOT'
+Writes the kernel, initrd and boot script to the boot area of the M8291 eMMC.
+Run it after a change in /boot/boot.cmd and after a kernel upgrade.
+It does nothing if the system does not run from the eMMC.
+
+Usage: m8291-emmc-boot-update [kernel version]
+
+Options:
+  kernel version  Kernel to start, for example 7.4.0-edge-histb.
+                  Default: the installed kernel in /boot/Image.
+  -h, --help      Show this help.
+
+Test variables:
+  ROOT=<folder> AREA=<device> ROOT_UUID=<uuid>
+
+Example:
+  sudo m8291-emmc-boot-update
+EOT
+}
+
+case "${1:-}" in
+	-h | --help) usage; exit 0 ;;
+	-*) fail "unknown option $1. Use --help" ;;
+esac
+(($# <= 1)) || fail "give one kernel version only. Use --help"
+# /boot/Image is a link to the installed kernel. The running kernel can be older.
+image="$(readlink "${BOOT}/Image" || true)"
+VERSION="${1:-${image#vmlinuz-}}"
+[[ -n "${VERSION}" ]] || fail "no kernel version. ${BOOT}/Image is not a link"
+[[ -f "${BOOT}/vmlinuz-${VERSION}" ]] || fail "no kernel ${VERSION} in ${BOOT}"
+
+if [[ -z "${AREA:-}" ]]; then
+	root_src="$(findmnt -n -o SOURCE /)"
+	[[ "${root_src}" == /dev/mmcblk0p2 ]] || { echo "The system does not run from the eMMC. Nothing to do."; exit 0; }
+	AREA=/dev/mmcblk0p1
+	(($(cat /sys/class/block/mmcblk0p1/start) == AREA_START_MIB * 2048)) || fail "the boot area is at a different position. Install again."
+fi
+[[ "$(blockdev --getsize64 "${AREA}")" == $((AREA_MIB << 20)) ]] || fail "${AREA} is not the boot area"
+ROOT_UUID="${ROOT_UUID:-$(findmnt -n -o UUID /)}"
+[[ -n "${ROOT_UUID}" ]] || fail "no UUID for the root file system"
+
+dtb_dir="${BOOT}/dtb-${VERSION}"; [[ -d "${dtb_dir}" ]] || dtb_dir="${BOOT}/dtb"
+work="$(mktemp -d)"; trap 'rm -rf "${work}"' EXIT
+cp "${BOOT}/histb/stage1.bin" "${work}/stage1"
+cp "${BOOT}/histb/bl31.bin" "${work}/bl31"
+cp "${dtb_dir}/hisilicon/hi3798mv300h-m8291.dtb" "${work}/dtb"
+cp "${BOOT}/vmlinuz-${VERSION}" "${work}/kernel"
+mkimage -A arm64 -O linux -T ramdisk -C none -n uInitrd -d "${BOOT}/initrd.img-${VERSION}" "${work}/initrd" > /dev/null
+
+# The settings of the user, with the root file system and the areas of the eMMC.
+args="$(sed -n 's/^setenv bootargs //p' "${BOOT}/boot.cmd" 2> /dev/null | tail -1 | tr -d "'" || true)"
+[[ -n "${args}" ]] || fail "no \"setenv bootargs\" line in ${BOOT}/boot.cmd"
+[[ "${args}" != *[\;\"\$\&]* ]] || fail "a character in the bootargs line is not possible"
+args="$(tr ' ' '\n' <<< "${args}" | grep -vE '^(root=.*|blkdevparts=.*|)$' | paste -sd' ')"
+args+=" root=UUID=${ROOT_UUID} blkdevparts=mmcblk0:${AREA_MIB}M@${AREA_START_MIB}M(armbi_boot),-(armbi_root)"
+((${#args} <= 800)) || fail "the bootargs line is too long"
+
+# name, offset in the slot (KiB), limit (KiB), load address
+# BL31 keeps 64 KiB for the device tree. The bootloader adds the start settings to it.
+PARTS=("stage1 0 4 0x02000000" "bl31 64 80 0x02001000" "dtb 192 56 0x02016000"
+	"kernel 1024 44032 0x08000000" "initrd 45056 36864 0x10000000")
+
+active="$(dd if="${AREA}" bs=8K count=1 status=none | tr -d '\0' | grep -ao 'setenv m8291_slot [01]' | tail -c 2 | tr -d '\n' || true)"
+slot=0; [[ "${active}" == 0 ]] && slot=1
+slot_kib=$((1024 + slot * SLOT_MIB * 1024))
+
+for part in "${PARTS[@]}"; do
+	read -r name off limit _ <<< "${part}"
+	size="$(stat -c %s "${work}/${name}")"
+	((size > 0 && size <= limit * 1024)) || fail "${name}: ${size} bytes, limit $((limit * 1024))"
+done
+
+{
+	echo "setenv m8291_slot ${slot}"
+	echo "mw.l 0x005efff8 0x00c00000"
+	echo "mw.l 0x005efffc 0x3f400000"
+	echo "setenv bootargs '${args}'"
+	for part in "${PARTS[@]}"; do
+		read -r name off _ addr <<< "${part}"
+		size="$(stat -c %s "${work}/${name}")"
+		printf 'mmc read 0 %s 0x%x 0x%x\n' "${addr}" $((AREA_START_MIB * 2048 + (slot_kib + off) * 2)) $(((size + 511) / 512))
+	done
+	echo "fdt addr 0x02016000"
+	echo "fdt resize"
+	printf 'fdt chosen 0x10000040 0x%x\n' $((0x10000000 + $(stat -c %s "${work}/initrd")))
+	echo "go 0x02000000"
+} > "${work}/boot.cmd"
+mkimage -A arm -O linux -T script -C none -n m8291 -d "${work}/boot.cmd" "${work}/boot.scr" > /dev/null
+(($(stat -c %s "${work}/boot.scr") <= 8192)) || fail "boot script is too large"
+
+for part in "${PARTS[@]}"; do
+	read -r name off _ _ <<< "${part}"
+	dd if="${work}/${name}" of="${AREA}" bs=64K seek=$(((slot_kib + off) * 1024)) oflag=seek_bytes conv=notrunc,fsync status=none
+done
+blockdev --flushbufs "${AREA}"
+for part in "${PARTS[@]}"; do
+	read -r name off _ _ <<< "${part}"
+	cmp -n "$(stat -c %s "${work}/${name}")" -i 0:$(((slot_kib + off) * 1024)) "${work}/${name}" "${AREA}" || fail "${name}: verify failed. The old slot is still active."
+done
+# The switch: one 8 KiB write.
+truncate -s 8192 "${work}/boot.scr"
+dd if="${work}/boot.scr" of="${AREA}" bs=8K count=1 conv=notrunc,fsync status=none
+echo "Boot area: kernel ${VERSION} is in slot ${slot}."

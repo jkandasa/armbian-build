@@ -1,0 +1,42 @@
+# Stock remote fe01
+[[protocols]]
+name = "m8291-fe01"
+protocol = "nec"
+variant = "nec"
+[protocols.scancodes]
+0x116 = "KEY_UP" # key up
+0x11a = "KEY_DOWN" # key down
+0x150 = "KEY_RIGHT" # key right
+0x151 = "KEY_LEFT" # key left
+0x113 = "KEY_OK" # key ok
+0x119 = "KEY_BACK" # Back
+0x111 = "KEY_HOME"
+0x14e = "KEY_1"
+0x10d = "KEY_2"
+0x10c = "KEY_3"
+0x14a = "KEY_4"
+0x109 = "KEY_5"
+0x108 = "KEY_6"
+0x146 = "KEY_7"
+0x105 = "KEY_8"
+0x104 = "KEY_9"
+0x101 = "KEY_0"
+0x118 = "KEY_VOLUMEUP" # volume up
+0x110 = "KEY_VOLUMEDOWN" # volume down
+0x140 = "KEY_POWER"
+0x143 = "KEY_SETUP"
+0x10f = "KEY_F12"
+0x14c = "KEY_MENU"
+0x100 = "KEY_FN_S"
+0x141 = "KEY_MUTE"
+0x142 = "KEY_BACKSPACE"
+0x1f1 = "KEY_F6"
+0x1f2 = "KEY_F7"
+0x1f3 = "KEY_F8"
+0x1f4 = "KEY_F9"
+0x1f5 = "KEY_F10"
+0x144 = "KEY_F11" # kodi
+0x155 = "KEY_REWIND" # rewind
+0x15a = "KEY_PLAYPAUSE" # play_pause
+0x152 = "KEY_STOP" # stop
+0x154 = "KEY_FASTFORWARD" # forward

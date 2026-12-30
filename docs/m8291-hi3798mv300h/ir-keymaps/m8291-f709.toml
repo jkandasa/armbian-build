@@ -1,0 +1,28 @@
+# Stock remote f709
+[[protocols]]
+name = "m8291-f709"
+protocol = "nec"
+variant = "necx"
+[protocols.scancodes]
+0x9f700 = "KEY_UP" # key up
+0x9f701 = "KEY_DOWN" # key down
+0x9f702 = "KEY_RIGHT" # key right
+0x9f703 = "KEY_LEFT" # key left
+0x9f71f = "KEY_OK" # key ok
+0x9f71c = "KEY_BACK" # Back
+0x9f71a = "KEY_MENU" # Menu
+0x9f70c = "KEY_HOME" # Home
+0x9f758 = "KEY_VOLUMEUP" # volume up
+0x9f75d = "KEY_VOLUMEDOWN" # volume down
+0x9f70a = "KEY_POWER" # Power
+0x9f74a = "KEY_FN_S" # Mouse
+0x9f70d = "KEY_MUTE" # MUTE
+0x9f780 = "KEY_SETUP" # Settings
+0x9f752 = "KEY_PAGEDOWN"
+0x9f751 = "KEY_PAGEUP"
+0x9f71b = "KEY_F11" # TV
+0x9f722 = "KEY_F12" # Search
+0x9f786 = "KEY_F6" # Netflix
+0x9f772 = "KEY_F7" # Youtube
+0x9f773 = "KEY_F8" # PrimeVideo
+0x9f771 = "KEY_F9" # PlayStore

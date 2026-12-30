@@ -1,0 +1,104 @@
+# TV box with PCB M8291, HiSilicon Hi3798MV300H, quad Cortex-A53, 1 GiB DDR3, 8 GB eMMC. Sold as China Mobile CM201-2.
+BOARD_NAME="M8291 Hi3798MV300H"
+BOARD_VENDOR="cmcc"
+BOARDFAMILY="histb"
+BOARD_MAINTAINER=""
+INTRODUCED="2025"
+KERNEL_TARGET="edge"
+KERNEL_TEST_TARGET="edge"
+BOOTCONFIG="none" # The stock bootloader starts the image.
+# The stock bootloader reserves all RAM above its stack at 0x005efed0, and refuses to load files there.
+# Two mw commands change its RAM bank to start at 0x00c00000. A reset restores it.
+# See docs/m8291-hi3798mv300h/install.md for the start commands.
+BOOTSCRIPT="boot-m8291-hi3798mv300h.cmd:boot.cmd"
+BOOT_FDT_FILE="hisilicon/hi3798mv300h-m8291.dtb"
+SERIALCON="ttyAMA0"
+# Audio controls, remote control keys, Bluetooth tools. The eMMC installer needs rsync and u-boot-tools.
+PACKAGE_LIST_BOARD="python3 alsa-utils ir-keytable bluez rsync u-boot-tools"
+# The stock bootloader reads only FAT from USB.
+BOOTFS_TYPE="fat"
+BOOTSIZE="256" # The default is 1024 MiB.
+KERNEL_BTF="no" # No debug info, for a shorter build
+PACKAGE_LIST_RM="armbian-firstrun-gui" # The standard first login sets up the image
+EXTRAWIFI="no" # The kernel has the RTL8822CS driver.
+# Official packages omit this board. Hold the board packages.
+BSPFREEZE="${BSPFREEZE:-yes}"
+
+enable_extension "histb-boot"
+
+# Unpack only the firmware for this board and for common USB adapters.
+function post_install_kernel_debs__m8291_small_firmware() {
+	display_alert "${BOARD}" "Limiting the firmware files" "info"
+	mkdir -p "${SDCARD}/etc/dpkg/dpkg.cfg.d"
+	cat <<- 'EOF' > "${SDCARD}/etc/dpkg/dpkg.cfg.d/m8291-firmware"
+		path-exclude=/lib/firmware/*
+		path-include=/lib/firmware/mediatek
+		path-include=/lib/firmware/mediatek/mt76*
+		path-include=/lib/firmware/mt76*
+		path-include=/lib/firmware/regulatory.db*
+		path-include=/lib/firmware/rt2*
+		path-include=/lib/firmware/rt73*
+		path-include=/lib/firmware/rtl_bt/*
+		path-include=/lib/firmware/rtl_nic/*
+		path-include=/lib/firmware/rtlwifi/*
+		path-include=/lib/firmware/rtw88/*
+	EOF
+}
+
+# The Bluetooth firmware in armbian-firmware is older.
+function post_family_tweaks__m8291_bluetooth_firmware() {
+	declare url="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261224/rtl_bt"
+	declare dir="${SDCARD}/lib/firmware/rtl_bt" file
+	declare -A sums=(
+		["rtl8822cs_fw.bin"]="42db5218c54b0638e1bafdbc7d0986172288e55a9e1c879080d41206bb87dfa2"
+		["rtl8822cs_config.bin"]="dbdc0a455f628337509afbdb6e1fb42e1622e3e876fc2aa962cc1b754709131c"
+	)
+
+	display_alert "${BOARD}" "Installing RTL8822CS Bluetooth firmware" "info"
+	mkdir -p "${dir}"
+	for file in "${!sums[@]}"; do
+		curl -fsSL --retry 3 -o "${dir}/${file}" "${url}/${file}" ||
+			exit_with_error "Download of Bluetooth firmware failed" "${file}"
+		echo "${sums[${file}]}  ${dir}/${file}" | sha256sum -c - ||
+			exit_with_error "Bluetooth firmware checksum mismatch" "${file}"
+	done
+}
+
+# An installer writes a partition table to the first byte of the eMMC. The stock bootloader starts there.
+function post_family_tweaks__m8291_lock_emmc() {
+	display_alert "${BOARD}" "Setting the eMMC to read-only" "info"
+	mkdir -p "${SDCARD}/etc/udev/rules.d"
+	cat <<- 'EOR' > "${SDCARD}/etc/udev/rules.d/60-m8291-emmc-readonly.rules"
+		# The stock bootloader starts at the first byte of the eMMC. An installer would erase it.
+		# To unlock until the next restart: echo 0 > /sys/block/mmcblk0/force_ro
+		# The lock stays off if the system runs from the eMMC.
+		ACTION=="add", SUBSYSTEM=="block", KERNEL=="mmcblk[0-9]", IMPORT{cmdline}="blkdevparts"
+		ACTION=="add", SUBSYSTEM=="block", KERNEL=="mmcblk[0-9]", ENV{DEVTYPE}=="disk", ATTRS{type}=="MMC", ENV{blkdevparts}!="*armbi_root*", ATTR{force_ro}="1"
+	EOR
+}
+
+function post_family_tweaks__m8291_login_warning() {
+	display_alert "${BOARD}" "Adding the installer warning to the login banner" "info"
+	mkdir -p "${SDCARD}/etc/update-motd.d"
+	cat <<- 'EOW' > "${SDCARD}/etc/update-motd.d/95-m8291-warning"
+		#!/bin/sh
+		printf '\n\033[1;31m WARNING: Never run armbian-install on this box. It erases the bootloader.\033[0m\n'
+		printf ' To install on the eMMC, start from the SD card and run: m8291-emmc-install --emmc\n\n'
+	EOW
+	chmod 755 "${SDCARD}/etc/update-motd.d/95-m8291-warning"
+}
+
+# The build installs armbian-config before this step. The diversion keeps the block after package upgrades.
+function post_repo_customize_image__m8291_block_armbian_install() {
+	declare file="/usr/lib/armbian-config/config.runtime.sh"
+	display_alert "${BOARD}" "Blocking armbian-install" "info"
+	mkdir -p "${SDCARD}${file%/*}"
+	chroot_sdcard dpkg-divert --local --rename --divert "${file}.orig" --add "${file}"
+	run_host_command_logged install -v -m 644 "${SRC}/packages/bsp/m8291-hi3798mv300h/block-armbian-install.sh" "${SDCARD}${file}"
+}
+
+# These tools keep the stock bootloader. See docs/m8291-hi3798mv300h/install.md.
+function post_family_tweaks__m8291_emmc_tools() {
+	display_alert "${BOARD}" "Adding the eMMC installer" "info"
+	run_host_command_logged install -v -m 755 "${SRC}/packages/bsp/m8291-hi3798mv300h/"m8291-emmc-* "${SDCARD}/usr/local/sbin/"
+}
