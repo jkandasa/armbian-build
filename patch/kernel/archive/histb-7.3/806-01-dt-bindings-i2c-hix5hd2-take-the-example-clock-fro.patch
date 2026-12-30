@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Subject: [PATCH] dt-bindings: i2c: hix5hd2: take the example clock from the CRG header
+
+The example includes the hix5hd2 clock enum header, whose only other
+consumer is the legacy CLK_OF_DECLARE driver the dtsi rewrite makes
+redundant. Take the clock from the Hi3716CV200 CRG header instead,
+like the SoC description does.
+
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+---
+--- a/Documentation/devicetree/bindings/i2c/hisilicon,hix5hd2-i2c.yaml
++++ b/Documentation/devicetree/bindings/i2c/hisilicon,hix5hd2-i2c.yaml
+@@ -39,13 +39,13 @@ unevaluatedProperties: false
+ 
+ examples:
+   - |
+-    #include <dt-bindings/clock/hix5hd2-clock.h>
++    #include <dt-bindings/clock/hisilicon,hi3716cv200-crg.h>
+ 
+     i2c@f8b10000 {
+         compatible = "hisilicon,hix5hd2-i2c";
+         reg = <0xf8b10000 0x1000>;
+         interrupts = <0 38 4>;
+-        clocks = <&clock HIX5HD2_I2C0_RST>;
++        clocks = <&crg HI3716CV200_I2C0_CLK>;
+         #address-cells = <1>;
+         #size-cells = <0>;
+     };

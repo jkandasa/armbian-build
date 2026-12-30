@@ -1,0 +1,62 @@
+Subject: [PATCH] usb: host: keep the Hi3798M root hubs awake
+
+The box does not find a USB keyboard that is connected after the start.
+A udev rule of Debian lets the root hubs sleep, and they then miss new
+devices. The root hubs now stay awake and the box finds the device.
+---
+diff --git a/drivers/usb/host/ehci-platform.c b/drivers/usb/host/ehci-platform.c
+--- a/drivers/usb/host/ehci-platform.c
++++ b/drivers/usb/host/ehci-platform.c
+@@ -29,6 +29,7 @@
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/reset.h>
+ #include <linux/sys_soc.h>
+ #include <linux/timer.h>
+@@ -394,9 +395,10 @@
+ 	 * suspend. Keep the root hub device awake with them at runtime:
+ 	 * once the USB core parks it, these hosts stop reporting port
+ 	 * changes and hotplugs go unnoticed.
++	 * User space can undo pm_runtime_forbid(), so hold a reference.
+ 	 */
+ 	if (ehci->no_rh_suspend)
+-		pm_runtime_forbid(&hcd->self.root_hub->dev);
++		pm_runtime_get_sync(&hcd->self.root_hub->dev);
+ 
+ 	device_wakeup_enable(hcd->self.controller);
+ 	device_enable_async_suspend(hcd->self.controller);
+@@ -434,6 +436,8 @@
+ 	if (priv->quirk_poll)
+ 		quirk_poll_end(priv);
+ 
++	if (hcd_to_ehci(hcd)->no_rh_suspend)
++		pm_runtime_put_noidle(&hcd->self.root_hub->dev);
+ 	usb_remove_hcd(hcd);
+ 
+ 	if (pdata->power_off)
+diff --git a/drivers/usb/host/ohci-platform.c b/drivers/usb/host/ohci-platform.c
+--- a/drivers/usb/host/ohci-platform.c
++++ b/drivers/usb/host/ohci-platform.c
+@@ -223,9 +223,10 @@
+ 	 * Like the EHCI side, keep the root hub device awake with its
+ 	 * host: the ports keep running and a parked root hub stops
+ 	 * reporting port changes on these parts.
++	 * User space can undo pm_runtime_forbid(), so hold a reference.
+ 	 */
+ 	if (ohci->flags & OHCI_QUIRK_NO_RH_SUSPEND)
+-		pm_runtime_forbid(&hcd->self.root_hub->dev);
++		pm_runtime_get_sync(&hcd->self.root_hub->dev);
+ 
+ 	device_wakeup_enable(hcd->self.controller);
+ 
+@@ -259,6 +260,8 @@
+ 	int clk;
+ 
+ 	pm_runtime_get_sync(&dev->dev);
++	if (hcd_to_ohci(hcd)->flags & OHCI_QUIRK_NO_RH_SUSPEND)
++		pm_runtime_put_noidle(&hcd->self.root_hub->dev);
+ 	usb_remove_hcd(hcd);
+ 
+ 	if (pdata->power_off)

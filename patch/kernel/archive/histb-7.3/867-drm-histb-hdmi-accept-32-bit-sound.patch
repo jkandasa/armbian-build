@@ -1,0 +1,17 @@
+From: Jeeva Kandasamy <jkandasa@gmail.com>
+Subject: [PATCH] drm/histb-hdmi: accept 32-bit sound
+
+The sound port offers S32_LE, a 24-bit sample in a 32-bit slot. The HDMI
+driver refuses it. Playback of S32_LE now starts.
+---
+diff --git a/drivers/gpu/drm/histb/histb-hdmi.c b/drivers/gpu/drm/histb/histb-hdmi.c
+--- a/drivers/gpu/drm/histb/histb-hdmi.c
++++ b/drivers/gpu/drm/histb/histb-hdmi.c
+@@ -1290,6 +1290,7 @@
+ 	{ 22, 0x05 },
+ 	{ 23, 0x09 },
+ 	{ 24, 0x0b },
++	{ 32, 0x0b },	/* 24-bit sample in a 32-bit slot */
+ };
+ 
+ /*

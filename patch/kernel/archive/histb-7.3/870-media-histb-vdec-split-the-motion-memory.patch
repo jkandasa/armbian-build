@@ -1,0 +1,158 @@
+Subject: [PATCH] media: histb-vdec: split the motion memory
+
+A 4K film fails to start when no free memory block of 34 MiB exists.
+The driver now uses one block of 2 MiB for each slot.
+---
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h
+@@ -129,14 +129,14 @@
+ 
+ /*
+  * The motion-history areas the core keeps per reference surface, one block per
+- * picture container in one allocation per context. The vendor sizes a block as
++ * picture container. Each block is a separate allocation. The vendor sizes a block as
+  * one macroblock row of 64 bytes per macroblock, with room for the row beyond
+  * the coded grid.
+  */
+ struct histb_vdec_v5_pmv {
+ 	struct device	*dev;
+-	dma_addr_t	dma;
+-	void		*va;
++	dma_addr_t	dma[V5R6_MAX_PMV_SLOTS];
++	void		*va[V5R6_MAX_PMV_SLOTS];
+ 	size_t		slot_bytes;
+ 	unsigned int	slots;
+ };
+@@ -323,6 +323,14 @@
+ int histb_vdec_v5_pmv_alloc(struct histb_vdec_v5 *dec, struct histb_vdec_v5_ctx *ctx,
+ 			  unsigned int mbs);
+ void histb_vdec_v5_pmv_free(struct histb_vdec_v5_ctx *ctx);
++
++/* A bad slot number gives the first slot, so the address is always valid. */
++static inline dma_addr_t
++histb_vdec_v5_pmv_dma(const struct histb_vdec_v5_ctx *ctx, unsigned int slot)
++{
++	return ctx->pmv.dma[slot < ctx->pmv.slots ? slot : 0];
++}
++
+ static inline void histb_vdec_v5_write(struct histb_vdec_v5 *dec, unsigned int reg,
+ 				     u32 val)
+ {
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c
+@@ -101,7 +101,7 @@
+ static dma_addr_t histb_vdec_v5_h264_pmv_dma(const struct histb_vdec_v5_ctx *ctx,
+ 					   unsigned int slot)
+ {
+-	return ctx->pmv.dma + (dma_addr_t)slot * ctx->pmv.slot_bytes;
++	return histb_vdec_v5_pmv_dma(ctx, slot);
+ }
+ 
+ /*
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c
+@@ -118,7 +118,7 @@
+ static dma_addr_t histb_vdec_v5_hevc_pmv_dma(const struct histb_vdec_v5_ctx *ctx,
+ 					   unsigned int slot)
+ {
+-	return ctx->pmv.dma + (dma_addr_t)slot * ctx->pmv.slot_bytes;
++	return histb_vdec_v5_pmv_dma(ctx, slot);
+ }
+ 
+ static bool
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c
+@@ -238,28 +238,32 @@
+ #define V5R6_PMV_PER_MB		64
+ #define V5R6_PMV_ROUND		143
+ 
++/*
++ * Each slot is a separate block. The free video memory can have no gap that is
++ * large enough for all the slots of a 4K stream.
++ */
+ int histb_vdec_v5_pmv_alloc(struct histb_vdec_v5 *dec, struct histb_vdec_v5_ctx *ctx,
+ 			  unsigned int mbs)
+ {
+ 	struct histb_vdec_v5_pmv *pmv = &ctx->pmv;
+-	size_t bytes;
++	size_t bytes = (mbs * V5R6_PMV_PER_MB + V5R6_PMV_ROUND) & ~127U;
+ 
+-	if (pmv->va && pmv->slots == V5R6_MAX_PMV_SLOTS &&
+-	    pmv->slot_bytes >= ((mbs * V5R6_PMV_PER_MB + V5R6_PMV_ROUND) &
+-				  ~127U))
++	if (pmv->slots == V5R6_MAX_PMV_SLOTS && pmv->slot_bytes >= bytes)
+ 		return 0;
+ 
+ 	histb_vdec_v5_pmv_free(ctx);
+ 
+ 	pmv->dev = dec->dev;
+-	pmv->slot_bytes = (mbs * V5R6_PMV_PER_MB + V5R6_PMV_ROUND) & ~127U;
+-	pmv->slots = V5R6_MAX_PMV_SLOTS;
+-	bytes = pmv->slot_bytes * pmv->slots;
+-
+-	pmv->va = dma_alloc_coherent(dec->dev, bytes, &pmv->dma, GFP_KERNEL);
+-	if (!pmv->va) {
+-		pmv->slots = 0;
+-		return -ENOMEM;
++	pmv->slot_bytes = bytes;
++	while (pmv->slots < V5R6_MAX_PMV_SLOTS) {
++		pmv->va[pmv->slots] = dma_alloc_coherent(dec->dev, bytes,
++							 &pmv->dma[pmv->slots],
++							 GFP_KERNEL);
++		if (!pmv->va[pmv->slots]) {
++			histb_vdec_v5_pmv_free(ctx);
++			return -ENOMEM;
++		}
++		pmv->slots++;
+ 	}
+ 
+ 	return 0;
+@@ -291,15 +295,12 @@
+ {
+ 	struct histb_vdec_v5_pmv *pmv = &ctx->pmv;
+ 
+-	if (!pmv->va)
+-		return;
+-
+-	dma_free_coherent(pmv->dev, pmv->slot_bytes * pmv->slots, pmv->va,
+-			  pmv->dma);
+-	pmv->va = NULL;
+-	pmv->dma = 0;
++	while (pmv->slots) {
++		pmv->slots--;
++		dma_free_coherent(pmv->dev, pmv->slot_bytes,
++				  pmv->va[pmv->slots], pmv->dma[pmv->slots]);
++	}
+ 	pmv->slot_bytes = 0;
+-	pmv->slots = 0;
+ }
+ 
+ void histb_vdec_v5_abort(struct histb_vdec_v5 *dec)
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c
+@@ -393,7 +393,7 @@
+ {
+ 	unsigned int slot = ctx->pmv.slots ? index % ctx->pmv.slots : 0;
+ 
+-	return ctx->pmv.dma + (dma_addr_t)slot * ctx->pmv.slot_bytes;
++	return histb_vdec_v5_pmv_dma(ctx, slot);
+ }
+ 
+ static int histb_vdec_v5_mpeg2_run(struct histb_vdec_v5_ctx *ctx,
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c
+@@ -1698,7 +1698,7 @@
+ static dma_addr_t histb_vdec_v5_mpeg4_pmv_dma(const struct histb_vdec_v5_ctx *ctx,
+ 					    unsigned int id)
+ {
+-	return ctx->pmv.dma + (dma_addr_t)(id - 1) * ctx->pmv.slot_bytes;
++	return histb_vdec_v5_pmv_dma(ctx, id - 1);
+ }
+ 
+ /*

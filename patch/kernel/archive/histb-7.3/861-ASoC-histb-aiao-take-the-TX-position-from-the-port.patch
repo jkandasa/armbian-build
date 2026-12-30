@@ -1,0 +1,193 @@
+Subject: [PATCH] ASoC: histb-aiao: take the TX position from the port
+
+The timer position can run ahead of the port. The application then overwrites
+samples that the port has not played. Playback has no clicks with this change.
+---
+diff --git a/sound/soc/hisilicon/histb-aiao-i2s.c b/sound/soc/hisilicon/histb-aiao-i2s.c
+--- a/sound/soc/hisilicon/histb-aiao-i2s.c
++++ b/sound/soc/hisilicon/histb-aiao-i2s.c
+@@ -12,24 +12,13 @@
+  * the application commits. The port freezes instead of wrapping when the ring
+  * fills, and resumes when that mark moves.
+  *
+- * Both the period boundary and the PCM position come from the tick below, not
+- * from the hardware. Neither hardware source works as a period boundary on its
+- * own:
++ * The transfer-finish interrupt does not work with a period-sized threshold. Thus
++ * a timer polls the port:
+  *
+- *  - the transfer-finish interrupt is meant to assert once the port has
+- *    played the number of bytes in its transfer-size threshold, but with
+- *    that threshold set to one period it never reaches the GIC: the port
+- *    stops after about 1.5 kB with TX_DISABLE_DONE set while the raw and
+- *    aggregated interrupt status both read 0. It does fire for small
+- *    thresholds, and not from 0x800 bytes upwards, so a period-sized
+- *    transfer cannot be the tick source.
+- *  - TX_BUFF_RPTR does track the audio timeline: it gains 192 kB/s and
+- *    stays one to two periods behind TX_BUFF_WPTR, and the word counter at
+- *    0x2320 counts transmitted words at the same 48 kHz. But feeding a
+- *    register position to the core while a timer announces the periods
+- *    makes the core's interrupt-side expectation (one period per elapsed)
+- *    disagree with it, and the stream stalls with a write timeout.
+- *  - on the receive side neither RX_WS_CNT nor RX_BCLK_CNT reports the
++ *  - TX: TX_BUFF_RPTR is the PCM position. The timer reports a period only when
++ *    TX_BUFF_RPTR has moved by one period. The timer is not the audio clock, so
++ *    a position from the timer lets the application overwrite queued samples.
++ *  - RX: the timer counts the periods. Neither RX_WS_CNT nor RX_BCLK_CNT reports the
+  *    clock the port is sampling with: they stay at zero while the ring
+  *    fills at full rate.
+  *
+@@ -139,6 +128,8 @@
+ #define AIAO_FSCLK_DIV_IDX		3	/* index 3 of the fs divider table selects 64 */
+ 
+ #define AIAO_BUFFER_ALIGN		128
++#define AIAO_TX_POLLS			4	/* polls in one period */
++#define AIAO_TX_POLL_MIN_NS		(500 * NSEC_PER_USEC)
+ #define AIAO_PERIOD_BYTES_MAX		4096
+ #define AIAO_BUFFER_BYTES		(8 * AIAO_PERIOD_BYTES_MAX)
+ 
+@@ -159,6 +150,7 @@
+ 	bool muted;
+ 	spinlock_t dsp_lock;
+ 	u32 watch_rptr;		/* TX_BUFF_RPTR at the previous tick */
++	unsigned int played;	/* TX bytes since the last reported period */
+ 	unsigned int stalls;	/* consecutive ticks with no pointer movement */
+ };
+ 
+@@ -402,6 +394,10 @@
+ 
+ 	port->period = ns_to_ktime(div_u64((u64)params_period_size(params) *
+ 					   NSEC_PER_SEC, rate));
++	/* Poll the TX position faster than the period. */
++	if (!port->rx)
++		port->period = max(port->period / AIAO_TX_POLLS,
++				   ns_to_ktime(AIAO_TX_POLL_MIN_NS));
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
+ 		ret = histb_aiao_rx_hw_params(substream, params, aiao, port);
+@@ -514,17 +510,10 @@
+ }
+ 
+ /*
+- * The tick owns the PCM position, so a transmit port that stops draining its
+- * ring would stay silent indefinitely: it keeps TX_ENABLE set -- the check in
+- * the tick below only catches a port that latched itself off -- and the
+- * application keeps receiving period boundaries for audio that never reaches
+- * the wire. Cross-check the port's own read pointer and require movement; after
+- * enough periods without any, call it an underrun. The position is deliberately
+- * not re-derived from that pointer: see the file header on the stream stalling
+- * when a register position is fed to the core while a timer announces the
+- * periods.
++ * Add the movement of the play pointer to port->played. Report an underrun if
++ * the pointer does not move for too many polls: the stream is silent then.
+  */
+-#define AIAO_TX_STALL_PERIODS 8
++#define AIAO_TX_STALL_POLLS (8 * AIAO_TX_POLLS)
+ 
+ static bool histb_aiao_tx_draining(struct histb_aiao_port *port,
+ 				   struct snd_pcm_runtime *runtime)
+@@ -536,14 +525,15 @@
+ 
+ 	if (delta) {
+ 		port->watch_rptr = rptr;
++		port->played += delta;
+ 		port->stalls = 0;
+ 		return true;
+ 	}
+ 
+-	if (++port->stalls < AIAO_TX_STALL_PERIODS)
++	if (++port->stalls < AIAO_TX_STALL_POLLS)
+ 		return true;
+ 
+-	dev_warn(dev, "tx enabled but stuck at %u for %u periods\n", rptr,
++	dev_warn(dev, "tx enabled but stuck at %u for %u polls\n", rptr,
+ 		 port->stalls);
+ 	return false;
+ }
+@@ -559,15 +549,13 @@
+ 	struct histb_aiao_port *port = container_of(timer, struct histb_aiao_port, tick);
+ 	struct snd_pcm_substream *substream = port->substream;
+ 	struct snd_pcm_runtime *runtime;
++	unsigned int period;
++	bool elapsed = true;
+ 
+ 	if (!substream || !READ_ONCE(port->running))
+ 		return HRTIMER_NORESTART;
+ 
+ 	runtime = substream->runtime;
+-	port->pos += runtime->period_size;
+-	if (port->pos >= runtime->buffer_size)
+-		port->pos -= runtime->buffer_size;
+-
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+ 		if (READ_ONCE(port->announced) &&
+ 		    !(readl(port->regs + TX_DSP_CTRL) & TX_ENABLE)) {
+@@ -604,8 +592,17 @@
+ 		if (!READ_ONCE(port->running))
+ 			return HRTIMER_NORESTART;
+ 		histb_aiao_tx_commit(port, runtime);
++
++		period = frames_to_bytes(runtime, runtime->period_size);
++		elapsed = port->played >= period;
++		port->played %= period;
++	} else {
++		port->pos += runtime->period_size;
++		if (port->pos >= runtime->buffer_size)
++			port->pos -= runtime->buffer_size;
+ 	}
+-	snd_pcm_period_elapsed(substream);
++	if (elapsed)
++		snd_pcm_period_elapsed(substream);
+ 
+ 	/* period_elapsed() can have run .trigger(STOP) through the core. */
+ 	if (!READ_ONCE(port->running))
+@@ -645,6 +642,8 @@
+ 		WRITE_ONCE(port->announced, false);
+ 		WRITE_ONCE(port->running, true);
+ 		port->stalls = 0;
++		if (!capture)
++			histb_aiao_tx_commit(port, substream->runtime);
+ 		hrtimer_start(&port->tick, port->period, HRTIMER_MODE_REL_SOFT);
+ 		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+@@ -679,8 +678,16 @@
+ 					    struct snd_pcm_substream *substream)
+ {
+ 	struct histb_aiao *aiao = snd_soc_component_get_drvdata(component);
++	struct histb_aiao_port *port = histb_aiao_substream_port(aiao, substream);
++	u32 rptr;
++
++	if (port->rx)
++		return port->pos;
+ 
+-	return histb_aiao_substream_port(aiao, substream)->pos;
++	rptr = readl(port->regs + TX_BUFF_RPTR) & GENMASK(23, 0);
++
++	return bytes_to_frames(substream->runtime, rptr) %
++	       substream->runtime->buffer_size;
+ }
+ 
+ /*
+@@ -783,8 +790,11 @@
+ static int histb_aiao_pcm_tx_ack(struct histb_aiao *aiao,
+ 				 struct snd_pcm_substream *substream)
+ {
+-	histb_aiao_tx_commit(histb_aiao_substream_port(aiao, substream),
+-			     substream->runtime);
++	struct histb_aiao_port *port = histb_aiao_substream_port(aiao, substream);
++
++	/* A commit starts the port. Before the start trigger, only fill the ring. */
++	if (READ_ONCE(port->running))
++		histb_aiao_tx_commit(port, substream->runtime);
+ 
+ 	return 0;
+ }
+@@ -832,6 +842,8 @@
+ 	u32 bypass = capture ? RX_BYPASS_EN : TX_BYPASS_EN;
+ 
+ 	port->pos = 0;
++	port->watch_rptr = 0;
++	port->played = 0;
+ 	writel(0, port->regs + woff);
+ 	writel(0, port->regs + off);
+ 	writel(bypass, port->regs + dsp);

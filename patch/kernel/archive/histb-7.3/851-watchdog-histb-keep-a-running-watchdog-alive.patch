@@ -1,0 +1,26 @@
+Subject: [PATCH] watchdog: histb: keep a running watchdog alive
+
+The boot chain can start the watchdog before the kernel.
+The kernel keeps this watchdog alive until user space opens it.
+---
+diff --git a/drivers/watchdog/histb_wdt.c b/drivers/watchdog/histb_wdt.c
+--- a/drivers/watchdog/histb_wdt.c
++++ b/drivers/watchdog/histb_wdt.c
+@@ -265,6 +265,17 @@ static int histb_wdt_probe(struct platform_device *pdev)
+ 	watchdog_init_timeout(&wdt->wdd, 0, dev);
+ 	histb_wdt_set_timeout(&wdt->wdd, wdt->wdd.timeout);
+
++	res = clk_enable(wdt->clk);
++	if (res)
++		return res;
++	if (readl_relaxed(wdt->base + HISTB_WDT_CONTROL) &
++	    HISTB_WDT_RESET_ENABLE) {
++		histb_wdt_arm(wdt, wdt->load_val);
++		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
++	} else {
++		clk_disable(wdt->clk);
++	}
++
+ 	watchdog_stop_on_reboot(&wdt->wdd);
+ 	platform_set_drvdata(pdev, wdt);
+

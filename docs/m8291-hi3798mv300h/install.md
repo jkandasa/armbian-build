@@ -38,10 +38,9 @@ Do not start Android with the card connected.
 | Branch | Kernel | Status |
 | --- | --- | --- |
 | `edge` | 7.4 | Supported |
-| `current` | 7.3 | Not available |
+| `current` | 7.3 | Not tested on the box |
 
-The kernel patches are for 7.4. Some of them do not apply to 7.3.
-A build with `BRANCH=current` needs its own patches, configuration and tests.
+Use `edge` for normal use. Test `current` from a card first.
 
 ## Build the image
 
@@ -51,10 +50,16 @@ Build the `edge` image:
 ./compile.sh build BOARD=m8291-hi3798mv300h BRANCH=edge RELEASE=trixie BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
 ```
 
+Build the `current` image:
+
+```bash
+./compile.sh build BOARD=m8291-hi3798mv300h BRANCH=current RELEASE=trixie BUILD_MINIMAL=no BUILD_DESKTOP=no KERNEL_CONFIGURE=no
+```
+
 Use `BUILD_MINIMAL=yes` for a smaller image with fewer tools.
 
 The image file is in `output/images/`.
-The file name contains `M8291-hi3798mv300h` and `edge`.
+The file name contains `M8291-hi3798mv300h` and the branch.
 
 ## Write the image to a card
 
@@ -304,6 +309,17 @@ ls -l /boot/Image /boot/uInitrd /boot/dtb/hisilicon/hi3798mv300h-m8291.dtb
 
 5. On a system that runs from the eMMC, run `sudo m8291-emmc-boot-update`.
 6. Restart the box.
+
+### Change between edge and current
+
+Use the same steps, with the files of the other branch.
+For `current`, build with `BRANCH=current` and install `linux-image-current-histb` and `linux-dtb-current-histb`.
+The old kernel stays installed. The last installed kernel starts.
+
+To go back, install the files of the old branch again. Then do steps 4 to 6.
+If the new kernel does not start, start from the card.
+
+### Files that the upgrade does not change
 
 This upgrade does not change the start script or the files in `/boot/histb`.
 To update the start script, copy `config/bootscripts/boot-m8291-hi3798mv300h.cmd` to `/boot/boot.cmd`.

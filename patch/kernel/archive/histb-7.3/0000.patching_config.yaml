@@ -1,0 +1,17 @@
+config:
+  name: histb-7.3
+  kind: kernel
+  type: mainline
+  branch: linux-7.3.y
+  last-known-good-tag: v7.3.11
+  maintainers: []
+
+  dts-directories:
+    - { source: "dt", target: "arch/arm64/boot/dts/hisilicon" }
+
+  auto-patch-dt-makefile:
+    - { directory: "arch/arm64/boot/dts/hisilicon", config-var: "CONFIG_ARCH_HISI" }
+
+  patches-to-git:
+    do-not-commit-files:
+      - "MAINTAINERS"

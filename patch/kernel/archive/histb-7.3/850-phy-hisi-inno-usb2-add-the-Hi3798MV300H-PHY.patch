@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Tue, 29 Dec 2026 12:00:00 +0000
+Subject: [PATCH] phy: hisi-inno-usb2: add the Hi3798MV300H PHY
+
+Set up the USB 2.0 ports of the Hi3798MV300H.
+Without these registers, a USB device is not found.
+The values come from the M8291 bootloader.
+---
+diff --git a/drivers/phy/hisilicon/phy-hisi-inno-usb2.c b/drivers/phy/hisilicon/phy-hisi-inno-usb2.c
+index 1aa17a9..f6d2a6e 100644
+--- a/drivers/phy/hisilicon/phy-hisi-inno-usb2.c
++++ b/drivers/phy/hisilicon/phy-hisi-inno-usb2.c
+@@ -26,6 +26,9 @@
+ #define PHY_TYPE_1	1
+ /* Hi3798MV200: no test port, so clocks and resets are all the phy needs */
+ #define PHY_TYPE_2	2
++/* Hi3798MV300H: each port has its own memory-mapped registers */
++#define PHY_TYPE_3	3
++#define PHY_TYPE_3_PORT_STRIDE	0x400
+ 
+ #define PHY_TEST_DATA		GENMASK(7, 0)
+ #define PHY_TEST_ADDR_OFFSET	8
+@@ -54,6 +57,7 @@ struct hisi_inno_phy_priv {
+ 	struct clk *ref_clk;
+ 	struct reset_control *por_rst;
+ 	unsigned int type;
++	u32 reg_7c;
+ 	struct hisi_inno_phy_port ports[INNO_PHY_PORT_NUM];
+ };
+ 
+@@ -86,8 +90,44 @@ static void hisi_inno_phy_write_reg(struct hisi_inno_phy_priv *priv,
+ 	writel(val, reg);
+ }
+ 
+-static void hisi_inno_phy_setup(struct hisi_inno_phy_priv *priv)
++/* The values come from the bootloader of a Hi3798MV300H box. */
++static const struct {
++	u16 offset;
++	u8 val;
++} hisi_inno_phy_mv300h_setup[] = {
++	{ 0x18, 0x05 },
++	{ 0x08, 0x5c },
++	{ 0x00, 0x1c },
++	{ 0x14, 0x84 },
++	{ 0x10, 0xd7 },
++};
++
++static void hisi_inno_phy_mv300h_init(struct hisi_inno_phy_port *port)
++{
++	struct hisi_inno_phy_priv *priv = port->priv;
++	void __iomem *base = priv->mmio +
++			     (port - priv->ports) * PHY_TYPE_3_PORT_STRIDE;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(hisi_inno_phy_mv300h_setup); i++) {
++		writel(hisi_inno_phy_mv300h_setup[i].val,
++		       base + hisi_inno_phy_mv300h_setup[i].offset);
++		udelay(20);
++	}
++
++	writel(priv->reg_7c, base + 0x7c);
++	udelay(20);
++}
++
++static void hisi_inno_phy_setup(struct hisi_inno_phy_port *port)
+ {
++	struct hisi_inno_phy_priv *priv = port->priv;
++
++	if (priv->type == PHY_TYPE_3) {
++		hisi_inno_phy_mv300h_init(port);
++		return;
++	}
++
+ 	/*
+ 	 * Hi3798MV200 has no test port: the window base is the first register
+ 	 * of the port's own register file, so strobing a test word there is a
+@@ -117,7 +157,7 @@ static int hisi_inno_phy_init(struct phy *phy)
+ 	udelay(POR_RST_COMPLETE_TIME);
+ 
+ 	/* Set up phy registers */
+-	hisi_inno_phy_setup(priv);
++	hisi_inno_phy_setup(port);
+ 
+ 	reset_control_deassert(port->utmi_rst);
+ 	udelay(UTMI_RST_COMPLETE_TIME);
+@@ -166,12 +206,15 @@ static int hisi_inno_phy_probe(struct platform_device *pdev)
+ 	if (IS_ERR(priv->ref_clk))
+ 		return PTR_ERR(priv->ref_clk);
+ 
+-	priv->por_rst = devm_reset_control_get_exclusive(dev, NULL);
++	priv->por_rst = devm_reset_control_array_get_exclusive(dev);
+ 	if (IS_ERR(priv->por_rst))
+ 		return PTR_ERR(priv->por_rst);
+ 
+ 	priv->type = (uintptr_t) of_device_get_match_data(dev);
+ 
++	/* The bootloader uses a different value for the single-port PHY. */
++	priv->reg_7c = of_get_available_child_count(np) > 1 ? 0x68 : 0xe8;
++
+ 	for_each_child_of_node_scoped(np, child) {
+ 		struct reset_control *rst;
+ 		struct phy *phy;
+@@ -210,6 +253,8 @@ static const struct of_device_id hisi_inno_phy_of_match[] = {
+ 	  .data = (void *) PHY_TYPE_1 },
+ 	{ .compatible = "hisilicon,hi3798mv200-usb2-phy",
+ 	  .data = (void *) PHY_TYPE_2 },
++	{ .compatible = "hisilicon,hi3798mv300h-usb2-phy",
++	  .data = (void *) PHY_TYPE_3 },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, hisi_inno_phy_of_match);

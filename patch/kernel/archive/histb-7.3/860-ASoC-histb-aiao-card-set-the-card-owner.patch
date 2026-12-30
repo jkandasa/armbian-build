@@ -1,0 +1,15 @@
+Subject: [PATCH] ASoC: histb-aiao-card: set the card owner
+
+The kernel does not show a warning when the card registers.
+---
+diff --git a/sound/soc/hisilicon/histb-aiao-card.c b/sound/soc/hisilicon/histb-aiao-card.c
+--- a/sound/soc/hisilicon/histb-aiao-card.c
++++ b/sound/soc/hisilicon/histb-aiao-card.c
+@@ -138,6 +138,7 @@
+ 
+ 	card = &priv->card;
+ 	card->dev = dev;
++	card->owner = THIS_MODULE;
+ 	card->driver_name = "histb-aiao";
+ 	card->dai_link = priv->link;
+ 

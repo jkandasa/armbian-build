@@ -1,0 +1,31 @@
+Subject: [PATCH] drm/histb: keep RGB on the Hi3798MV300
+
+HDMI shows correct colours.
+The bootloader leaves an RGB to YCbCr converter on.
+---
+diff --git a/drivers/gpu/drm/histb/histb-vdp4.c b/drivers/gpu/drm/histb/histb-vdp4.c
+--- a/drivers/gpu/drm/histb/histb-vdp4.c
++++ b/drivers/gpu/drm/histb/histb-vdp4.c
+@@ -116,6 +116,10 @@
+ #define   MV310_GFX_READ_PROGRESSIVE	1	/* U_GFX_READ_CTRL.read_mode */
+ #define MV310_L0_ALPHA			0x5094
+ 
++/* Hi3798MV300: RGB to YCbCr converter of GP0. The bootloader leaves it on. */
++#define MV300_GP0_CSC_CTRL		0xd500
++#define   MV300_GP0_CSC_EN		BIT(0)
++
+ /* Post-scale stage GP0. */
+ #define MV310_GP0_DFPOS			0x6880
+ #define MV310_GP0_DLPOS			0x6884
+@@ -458,6 +462,11 @@
+ 	vo_write(vdp, MV310_MST_RCHN_PRIO,
+ 		 vo_read(vdp, MV310_MST_RCHN_PRIO) | BIT(2));
+ 
++	if (of_device_is_compatible(vdp->dev->of_node,
++				    "hisilicon,hi3798mv300-vdp"))
++		vo_write(vdp, MV300_GP0_CSC_CTRL,
++			 vo_read(vdp, MV300_GP0_CSC_CTRL) & ~MV300_GP0_CSC_EN);
++
+ 	vo_write(vdp, MIXG0_BKG, 0);
+ 	vo_write(vdp, MIXG0_BKALPHA, 0);
+ 	vo_write(vdp, MIXG0_SLOT, 1);

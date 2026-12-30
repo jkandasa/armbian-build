@@ -2,7 +2,7 @@
 
 The board id is `m8291-hi3798mv300h`.
 The family is `histb`.
-The only kernel branch is `edge`, kernel 7.4.
+The kernel branches are `edge`, kernel 7.4, and `current`, kernel 7.3.
 
 ## Files
 
@@ -11,11 +11,12 @@ The only kernel branch is `edge`, kernel 7.4.
 | `config/boards/m8291-hi3798mv300h.tvb` | Board entry, firmware files |
 | `config/bootscripts/boot-m8291-hi3798mv300h.cmd` | Start script |
 | `config/sources/families/histb.conf` | Family entry |
-| `config/kernel/linux-histb-edge.config` | Kernel configuration |
+| `config/kernel/linux-histb-{current,edge}.config` | Kernel configuration |
 | `extensions/histb-boot.sh` | Builds the boot programs |
 | `packages/bsp/m8291-hi3798mv300h/` | eMMC tools |
 | `lib/functions/image/initrd.sh` | The build makes a new initrd if a udev rule changes |
-| `patch/kernel/archive/histb-7.4/` | Kernel patches |
+| `patch/kernel/archive/histb-7.4/` | Kernel patches for `edge` |
+| `patch/kernel/archive/histb-7.3/` | Kernel patches for `current` |
 | `patch/kernel/archive/histb-7.4/dt/hi3798mv300h-m8291.dts` | Board device tree |
 
 ## Kernel patches
@@ -25,6 +26,13 @@ The only kernel branch is `edge`, kernel 7.4.
 | `000` to `815` | <https://github.com/histb-mainline/patches> |
 | `850` to `874` | Changes for the Hi3798MV300H and driver fixes |
 | `852` | Based on <https://github.com/hataketsu/hi3798mv300-mainline> |
+
+`histb-7.3` has the same patches, with these differences:
+
+- `003` adds a memory helper from kernel 7.4.
+- `260-01` and `807-01` are not included. This box does not need them.
+
+Make a change to a board patch or to the device tree in both folders.
 
 ## Boot programs
 

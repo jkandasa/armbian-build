@@ -1,0 +1,62 @@
+Subject: [PATCH] ASoC: hisilicon: histb-aiao: add the Hi3798MV300 ports
+
+The Hi3798MV300 sends audio to HDMI and to its internal DAC.
+The port numbers come from the vendor SDK.
+---
+diff --git a/sound/soc/hisilicon/histb-aiao-i2s.c b/sound/soc/hisilicon/histb-aiao-i2s.c
+--- a/sound/soc/hisilicon/histb-aiao-i2s.c
++++ b/sound/soc/hisilicon/histb-aiao-i2s.c
+@@ -199,6 +199,7 @@
+ 	unsigned int num_ports;
+ 	u8 tx_sd_offset;
+ 	bool tx_sd_own_lanes;
++	bool tx_sd_offset_keep;	/* keep the reset value of TX_SD_OFFSET */
+ };
+ 
+ struct histb_aiao {
+@@ -321,6 +322,8 @@
+ 	if (aiao->variant->tx_sd_own_lanes)
+ 		val |= FIELD_PREP(TX_SD0_SEL, 0) | FIELD_PREP(TX_SD1_SEL, 1) |
+ 		       FIELD_PREP(TX_SD2_SEL, 2) | FIELD_PREP(TX_SD3_SEL, 3);
++	if (aiao->variant->tx_sd_offset_keep)
++		val |= readl(port->regs + TX_IF_ATTRI) & TX_SD_OFFSET;
+ 	writel(val, port->regs + TX_IF_ATTRI);
+ 	histb_aiao_tx_dsp_write(port, false);
+ 
+@@ -931,6 +934,13 @@
+ 	[HISTB_AIAO_HDMI_RX] = { 0, 2, HISTB_AIAO_HDMI_TX, true },
+ };
+ 
++/* The Hi3798MV300 also has an internal DAC on transmit port 1. */
++static const struct histb_aiao_port_spec hi3798mv300_ports[] = {
++	[HISTB_AIAO_HDMI_TX] = { 2, 2, HISTB_AIAO_HDMI_RX, false },
++	[HISTB_AIAO_HDMI_RX] = { 0, 2, HISTB_AIAO_HDMI_TX, true },
++	[HISTB_AIAO_DAC_TX] = { 1, 1, HISTB_AIAO_NO_PARTNER, false },
++};
++
+ static const struct histb_aiao_variant hi3798mv100_aiao = {
+ 	.ports = hi3798mv100_ports,
+ 	.num_ports = ARRAY_SIZE(hi3798mv100_ports),
+@@ -943,6 +953,13 @@
+ 	.tx_sd_own_lanes = true,
+ };
+ 
++static const struct histb_aiao_variant hi3798mv300_aiao = {
++	.ports = hi3798mv300_ports,
++	.num_ports = ARRAY_SIZE(hi3798mv300_ports),
++	.tx_sd_own_lanes = true,
++	.tx_sd_offset_keep = true,
++};
++
+ /*
+  * The DAI index is the index into histb_aiao::port, so the two tables have to
+  * stay in the order of the enum. The first entry keeps .id unset: the SoC core
+@@ -1128,6 +1145,8 @@
+ 	  .data = &hi3798mv100_aiao },
+ 	{ .compatible = "hisilicon,hi3798mv200-aiao-i2s",
+ 	  .data = &hi3798mv200_aiao },
++	{ .compatible = "hisilicon,hi3798mv300-aiao-i2s",
++	  .data = &hi3798mv300_aiao },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, histb_aiao_of_match);

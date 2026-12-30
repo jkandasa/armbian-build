@@ -1,0 +1,276 @@
+Subject: [PATCH] media: histb-vpss: support sizes that are not a multiple of 16
+
+A 1080 line picture gets a green edge after scaling, and BT.709 video is
+refused. A picture in a padded buffer is stretched. The output now matches
+software scaling.
+---
+diff --git a/drivers/media/platform/hisilicon/histb-vpss.c b/drivers/media/platform/hisilicon/histb-vpss.c
+--- a/drivers/media/platform/hisilicon/histb-vpss.c
++++ b/drivers/media/platform/hisilicon/histb-vpss.c
+@@ -152,6 +152,7 @@
+ 	struct v4l2_pix_format	src_fmt;
+ 	struct v4l2_pix_format	dst_fmt;
+ 	struct v4l2_rect	crop;
++	struct v4l2_rect	compose;
+ 	struct v4l2_ctrl_handler ctrl_handler;
+ 	struct v4l2_ctrl	*dei_ctrl;
+ 	struct v4l2_ctrl	*hflip;
+@@ -183,6 +184,7 @@
+ 	unsigned int	height;
+ 	unsigned int	out_width;
+ 	unsigned int	out_height;
++	unsigned int	dst_height;
+ 	unsigned int	src_stride;
+ 	unsigned int	dst_stride;
+ 	bool		in_422;
+@@ -219,6 +221,7 @@
+ static int histb_vpss_reset(struct histb_vpss *vpss);
+ static int histb_vpss_kick(struct histb_vpss *vpss, dma_addr_t first);
+ static void histb_vpss_reset_crop(struct histb_vpss_ctx *ctx);
++static void histb_vpss_reset_compose(struct histb_vpss_ctx *ctx);
+ static void histb_vpss_dei_free(struct histb_vpss_ctx *ctx);
+ 
+ static struct device *vpss_dev_of_ctx(const struct histb_vpss_ctx *ctx)
+@@ -245,7 +248,7 @@
+ 
+ static unsigned int histb_vpss_stride(unsigned int width, unsigned int bpl)
+ {
+-	return max(width, round_up(bpl, VPSS_ALIGN));
++	return round_up(max(width, bpl), VPSS_ALIGN);
+ }
+ 
+ /*
+@@ -273,9 +276,9 @@
+ static int histb_vpss_fill_fmt(const struct histb_vpss_fmt *f,
+ 			       struct v4l2_pix_format *pix)
+ {
+-	unsigned int width = clamp_t(u32, ALIGN(pix->width, VPSS_ALIGN),
++	unsigned int width = clamp_t(u32, ALIGN(pix->width, 2),
+ 				     VPSS_MIN_WIDTH, VPSS_MAX_WIDTH);
+-	unsigned int height = clamp_t(u32, ALIGN(pix->height, VPSS_ALIGN),
++	unsigned int height = clamp_t(u32, ALIGN(pix->height, 2),
+ 				      VPSS_MIN_HEIGHT, VPSS_MAX_HEIGHT);
+ 	unsigned int stride;
+ 
+@@ -286,7 +289,8 @@
+ 	pix->height = height;
+ 	pix->pixelformat = f->fourcc;
+ 	pix->field = V4L2_FIELD_NONE;
+-	pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
++	if (pix->colorspace == V4L2_COLORSPACE_DEFAULT)
++		pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
+ 
+ 	/* A packed pair is two bytes per pixel and one plane, so the row is at
+ 	 * least 2 * width long and a client asking for less is asking for a
+@@ -307,6 +311,16 @@
+ 	return 0;
+ }
+ 
++/* The block does not convert colours. */
++static void histb_vpss_copy_colours(struct v4l2_pix_format *dst,
++				    const struct v4l2_pix_format *src)
++{
++	dst->colorspace = src->colorspace;
++	dst->xfer_func = src->xfer_func;
++	dst->ycbcr_enc = src->ycbcr_enc;
++	dst->quantization = src->quantization;
++}
++
+ static int histb_vpss_querycap(struct file *file, void *priv,
+ 			       struct v4l2_capability *cap)
+ {
+@@ -352,6 +366,7 @@
+ static int histb_vpss_try_fmt(struct file *file, void *priv,
+ 			      struct v4l2_format *f)
+ {
++	struct histb_vpss_ctx *ctx = histb_vpss_ctx_of(file);
+ 	const struct histb_vpss_fmt *tab, *fmt;
+ 	unsigned int n;
+ 
+@@ -361,6 +376,8 @@
+ 	} else {
+ 		tab = histb_vpss_cap_fmts;
+ 		n = ARRAY_SIZE(histb_vpss_cap_fmts);
++		if (f->fmt.pix.colorspace == V4L2_COLORSPACE_DEFAULT)
++			histb_vpss_copy_colours(&f->fmt.pix, &ctx->src_fmt);
+ 	}
+ 
+ 	fmt = histb_vpss_find(tab, n, f->fmt.pix.pixelformat);
+@@ -395,6 +412,7 @@
+ 			return -EINVAL;
+ 		}
+ 		ctx->src_fmt = f->fmt.pix;
++		histb_vpss_copy_colours(&ctx->dst_fmt, &ctx->src_fmt);
+ 		histb_vpss_reset_crop(ctx);
+ 	} else {
+ 		/* The block converts between chroma orders but not between the
+@@ -411,10 +429,19 @@
+ 		if (!src || !dst || src->fmt422 != dst->fmt422)
+ 			return -EINVAL;
+ 		ctx->dst_fmt = f->fmt.pix;
++		histb_vpss_reset_compose(ctx);
+ 	}
+ 	return 0;
+ }
+ 
++static void histb_vpss_reset_compose(struct histb_vpss_ctx *ctx)
++{
++	ctx->compose = (struct v4l2_rect){
++		.width = ctx->dst_fmt.width,
++		.height = ctx->dst_fmt.height,
++	};
++}
++
+ static void histb_vpss_reset_crop(struct histb_vpss_ctx *ctx)
+ {
+ 	ctx->crop.left = 0;
+@@ -443,12 +470,15 @@
+ 			return -EINVAL;
+ 		sel->r = ctx->crop;
+ 		return 0;
+-	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+ 	case V4L2_SEL_TGT_COMPOSE:
++		if (!V4L2_TYPE_IS_CAPTURE(sel->type))
++			return -EINVAL;
++		sel->r = ctx->compose;
++		return 0;
++	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+ 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+ 		if (!V4L2_TYPE_IS_CAPTURE(sel->type))
+ 			return -EINVAL;
+-		/* The port only ever writes the whole CAPTURE frame. */
+ 		sel->r.left = 0;
+ 		sel->r.top = 0;
+ 		sel->r.width = ctx->dst_fmt.width;
+@@ -465,7 +495,8 @@
+  * IMGSIZE shrinks to the window. A VHDCROP window instead leaves the pipeline
+  * waiting for a completion that never arrives, so the destination stays whole.
+  *
+- * Offsets are on the block's own grid: rows and columns of 16 pixels.
++ * Offsets are on the block's own grid: rows and columns of 16 pixels. The
++ * size only has to keep whole chroma samples.
+  */
+ static int histb_vpss_s_selection(struct file *file, void *priv,
+ 				  struct v4l2_selection *sel)
+@@ -474,21 +505,24 @@
+ 	struct v4l2_rect r = sel->r;
+ 
+ 	if (V4L2_TYPE_IS_CAPTURE(sel->type)) {
+-		/* G_SELECTION reports COMPOSE as the whole CAPTURE frame, so
+-		 * S_SELECTION accepts exactly that and nothing smaller: the
+-		 * port has no working destination window.
++		/* The port has no working destination window, but it can write
++		 * a smaller picture from the first row of the frame. The rest
++		 * of the frame keeps its content.
+ 		 */
+ 		if (sel->target != V4L2_SEL_TGT_COMPOSE || r.left || r.top ||
+-		    r.width != ctx->dst_fmt.width ||
+-		    r.height != ctx->dst_fmt.height)
++		    r.width % 2 || r.height % 2 ||
++		    r.width < VPSS_MIN_WIDTH || r.height < VPSS_MIN_HEIGHT ||
++		    r.width > ctx->dst_fmt.width ||
++		    r.height > ctx->dst_fmt.height)
+ 			return -EINVAL;
++		ctx->compose = r;
+ 		sel->r = r;
+ 		return 0;
+ 	}
+ 	if (sel->target != V4L2_SEL_TGT_CROP)
+ 		return -EINVAL;
+ 
+-	if (r.left % 16 || r.top % 16 || r.width % 16 || r.height % 16 ||
++	if (r.left % 16 || r.top % 16 || r.width % 2 || r.height % 2 ||
+ 	    !r.width || !r.height ||
+ 	    r.left + r.width > ctx->src_fmt.width ||
+ 	    r.top + r.height > ctx->src_fmt.height)
+@@ -678,6 +712,7 @@
+ 	unsigned int	off_x;
+ 	unsigned int	off_y;
+ 	unsigned int	frame_h;
++	unsigned int	out_frame_h;
+ 	unsigned int	out_w;
+ 	unsigned int	out_h;
+ 	unsigned int	in_stride;
+@@ -748,7 +783,7 @@
+ 	s[VPSS_VHDSIZE / 4] =
+ 		FIELD_PREP(VPSS_VHDSIZE_WIDTH, p->out_w - 1) |
+ 		FIELD_PREP(VPSS_VHDSIZE_HEIGHT, p->out_h - 1);
+-	dst_c = lower_32_bits(p->out) + p->out_stride * p->out_h;
++	dst_c = lower_32_bits(p->out) + p->out_stride * p->out_frame_h;
+ 	s[VPSS_VHDYADDR / 4] = lower_32_bits(p->out);
+ 	s[VPSS_VHDCADDR / 4] = dst_c;
+ 	s[VPSS_VHDSTRIDE / 4] = FIELD_PREP(VPSS_VHDSTRIDE_Y, p->out_stride) |
+@@ -891,7 +926,7 @@
+ 		s[VPSS_VHDSIZE / 4] =
+ 			FIELD_PREP(VPSS_VHDSIZE_WIDTH, p->out_w - 1) |
+ 			FIELD_PREP(VPSS_VHDSIZE_HEIGHT, p->out_h - 1);
+-		dst_c = lower_32_bits(p->out) + p->out_stride * p->out_h;
++		dst_c = lower_32_bits(p->out) + p->out_stride * p->out_frame_h;
+ 		s[VPSS_VHDYADDR / 4] = lower_32_bits(p->out);
+ 		s[VPSS_VHDCADDR / 4] = dst_c;
+ 		s[VPSS_VHDSTRIDE / 4] = FIELD_PREP(VPSS_VHDSTRIDE_Y, p->out_stride) |
+@@ -937,7 +972,7 @@
+ 	in_fmt = p->in_422 ? VPSS4_FMT_YUV422SP : VPSS4_FMT_YUV420SP;
+ 	out_fmt = p->out_422 ? VPSS4_FMT_YUV422SP : VPSS4_FMT_YUV420SP;
+ 	in_c = p->in + (dma_addr_t)p->in_stride * p->frame_h;
+-	out_c = p->out + (dma_addr_t)p->out_stride * p->out_h;
++	out_c = p->out + (dma_addr_t)p->out_stride * p->out_frame_h;
+ 
+ 	memset(s, 0, vpss->var->image_size);
+ 
+@@ -1218,6 +1253,7 @@
+ 	p->off_x = job->in_x;
+ 	p->off_y = job->in_y;
+ 	p->frame_h = job->height;
++	p->out_frame_h = job->dst_height;
+ 	p->out_w = job->out_width;
+ 	p->out_h = job->out_height;
+ 	p->in_stride = job->src_stride;
+@@ -1525,7 +1561,7 @@
+ 			     FIELD_PREP(VPSS_VHDSIZE_HEIGHT, 2 * h - 1);
+ 	s[VPSS_VHDYADDR / 4] = lower_32_bits(job->dst);
+ 	s[VPSS_VHDCADDR / 4] = lower_32_bits(job->dst +
+-					     (size_t)job->dst_stride * 2 * h);
++					     (size_t)job->dst_stride * job->dst_height);
+ 	s[VPSS_VHDSTRIDE / 4] = FIELD_PREP(VPSS_VHDSTRIDE_Y, job->dst_stride) |
+ 			       FIELD_PREP(VPSS_VHDSTRIDE_C, job->dst_stride);
+ 
+@@ -1597,8 +1633,9 @@
+ 	job.dst = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+ 	job.width = ctx->src_fmt.width;
+ 	job.height = ctx->src_fmt.height;
+-	job.out_width = ctx->dst_fmt.width;
+-	job.out_height = ctx->dst_fmt.height;
++	job.out_width = ctx->compose.width;
++	job.out_height = ctx->compose.height;
++	job.dst_height = ctx->dst_fmt.height;
+ 	job.src_stride = ctx->src_fmt.bytesperline;
+ 	job.dst_stride = ctx->dst_fmt.bytesperline;
+ 	job.sharpness = ctx->sharpness ? ctx->sharpness->val : 0;
+@@ -1648,7 +1685,7 @@
+ 	 * the field it doubles, so a cropped bob is refused too.
+ 	 */
+ 	if (dei_mode == VPSS_DEI_BOB &&
+-	    (ctx->dst_fmt.height != job.height * 2 ||
++	    (job.out_height != job.height * 2 ||
+ 	     job.in_x || job.in_y ||
+ 	     job.in_w != job.width || job.in_h != job.height ||
+ 	     (src->field != V4L2_FIELD_TOP &&
+@@ -1712,7 +1749,8 @@
+ 		 * the chroma order is inert here too (an NV12 request came back
+ 		 * byte-identical to the NV21 one), so all of it is refused.
+ 		 */
+-		if (job.in_x || job.in_y || job.sharpness || job.hflip ||
++		if (job.width % VPSS_ALIGN || job.height % VPSS_ALIGN ||
++		    job.in_x || job.in_y || job.sharpness || job.hflip ||
+ 		    job.vflip || job.invert_uv || job.in_422 || job.out_422 ||
+ 		    job.in_w != job.out_height || job.in_h != job.out_width) {
+ 			dev_warn_ratelimited(vpss->dev,
+@@ -1838,6 +1876,7 @@
+ 	ctx->dst_fmt = ctx->src_fmt;
+ 	histb_vpss_fill_fmt(&histb_vpss_cap_fmts[0], &ctx->dst_fmt);
+ 	histb_vpss_reset_crop(ctx);
++	histb_vpss_reset_compose(ctx);
+ 
+ 	ret = histb_vpss_ctrls_create(ctx);
+ 	if (ret) {

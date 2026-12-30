@@ -1,0 +1,46 @@
+Subject: [PATCH] drm: histb: switch off the bootloader output at start
+
+A screen that connects after a start without a screen shows random pixels
+for some seconds. The kernel log also fills with "unexpected status" messages.
+The screen now stays black until the console comes up. The messages stop.
+---
+diff --git a/drivers/gpu/drm/histb/histb-hdmi.c b/drivers/gpu/drm/histb/histb-hdmi.c
+--- a/drivers/gpu/drm/histb/histb-hdmi.c
++++ b/drivers/gpu/drm/histb/histb-hdmi.c
+@@ -1709,6 +1709,13 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The bootloader can leave its picture on the output. Linux uses that
++	 * memory again, so a screen that connects later shows random pixels.
++	 */
++	histb_hdmi_phy_write(hdmi, PHY_TOP_PD,
++			     histb_hdmi_phy_read(hdmi, PHY_TOP_PD) | PHY_PD_ALL);
++
+ 	/* The audio input is on after a reset. The sink plays noise from it. */
+ 	histb_hdmi_audio_disable(hdmi);
+ 
+diff --git a/drivers/gpu/drm/histb/histb-vdp4.c b/drivers/gpu/drm/histb/histb-vdp4.c
+--- a/drivers/gpu/drm/histb/histb-vdp4.c
++++ b/drivers/gpu/drm/histb/histb-vdp4.c
+@@ -1693,6 +1693,9 @@
+ 		goto err_pm_put;
+ 	}
+ 
++	/* Stop the channel if the bootloader left it on. */
++	vo_write(vdp, HD_CTRL, MV310_DHD0_CTRL_DEFAULT);
++
+ 	ret = histb_vdp4_zme_init(vdp);
+ 	if (ret)
+ 		goto err_pm_put;
+@@ -1705,8 +1708,8 @@
+ 	 */
+ 	vdp->irq = platform_get_irq_optional(pdev, 0);
+ 	if (vdp->irq >= 0) {
++		vo_write(vdp, VO_INTMSK, 0);
+ 		vo_write(vdp, VO_MSKINTSTA, ~0u);
+-		vo_write(vdp, VO_INTMSK, ~0u);
+ 
+ 		ret = devm_request_irq(dev, vdp->irq, histb_vdp4_irq_handler,
+ 				       IRQF_SHARED, dev_name(dev), vdp);

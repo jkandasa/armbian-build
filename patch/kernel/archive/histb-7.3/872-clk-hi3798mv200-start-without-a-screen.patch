@@ -1,0 +1,27 @@
+Subject: [PATCH] clk: hi3798mv200: fix a blank screen after a start without a screen
+
+The screen stays blank when the box starts without it and it is connected
+later. The bootloader leaves the HDMI clock at two times the pixel clock.
+The picture now comes up.
+---
+diff --git a/drivers/clk/hisilicon/crg-hi3798mv200.c b/drivers/clk/hisilicon/crg-hi3798mv200.c
+--- a/drivers/clk/hisilicon/crg-hi3798mv200.c
++++ b/drivers/clk/hisilicon/crg-hi3798mv200.c
+@@ -640,6 +640,7 @@
+ #define  CRG54_VO_HD_CKEN		BIT(4)
+ #define  CRG54_VO_HD_CLK_SEL		BIT(16)
+ #define  CRG54_VO_HD_CLK_DIV		GENMASK(19, 18)
++#define  CRG54_MV300_HDMI_CLK_X2	BIT(28)
+ #define  CRG54_VO_HD_HDMI_CLK_SEL	BIT(29)
+ #define  CRG54_CLK_DIV_1		3
+ #define  CRG54_CLK_DIV_2		0
+@@ -981,6 +982,9 @@
+ 	 * nothing raised after the channel has already been configured.
+ 	 */
+ 	val &= ~CRG54_VO_HD_HDMI_CLK_SEL;
++	/* The bootloader sets this bit when it starts without a screen. */
++	if (clk->is_mv300)
++		val &= ~CRG54_MV300_HDMI_CLK_X2;
+ 	writel_relaxed(val | CRG54_VO_HD_CLK_SEL | CRG54_VO_HD_CKEN, clk->crg54);
+ 
+ 	return 0;

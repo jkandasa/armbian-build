@@ -72,7 +72,7 @@ CPUBOOST="true"
 The clock driver refuses more than 1350 MHz.
 These two files contain the limits:
 
-| File in `patch/kernel/archive/histb-7.4/` | Setting |
+| File in `patch/kernel/archive/histb-7.4/` and `histb-7.3/` | Setting |
 | --- | --- |
 | `852-clk-hi3798mv200-change-the-CPU-clock-through-the-CPU-PLL.patch` | `HI3798MV200_CPU_RATE_MAX` |
 | `dt/hi3798mv300h-m8291.dts` | `cpu_opp_table`, `turbo-mode` |
