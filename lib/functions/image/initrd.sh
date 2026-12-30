@@ -56,6 +56,7 @@ update_initramfs() {
 	initrd_files_to_hash=("${chroot_target}/usr/bin/bash" "${chroot_target}/etc/initramfs")
 	initrd_files_to_hash+=("${chroot_target}/etc/initramfs-tools" "${chroot_target}/usr/share/initramfs-tools/")
 	initrd_files_to_hash+=("${chroot_target}/etc/modprobe.d") # for MODULES_BLACKLIST
+	[[ -d "${chroot_target}/etc/udev/rules.d" ]] && initrd_files_to_hash+=("${chroot_target}/etc/udev/rules.d") # the udev hook copies the rules
 
 	# Plymouth: the initramfs hook copies the selected theme. Debian selects it in /etc/plymouth/plymouthd.conf,
 	# Ubuntu with the default.plymouth alternative (a symlink, added to the manifest below).
