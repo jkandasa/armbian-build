@@ -1,0 +1,352 @@
+Subject: [PATCH] ASoC: hisilicon: add the Hi3798MV300 audio DAC
+
+This driver supplies the analog audio output.
+The register facts come from the vendor SDK.
+---
+diff --git a/sound/soc/hisilicon/Kconfig b/sound/soc/hisilicon/Kconfig
+--- a/sound/soc/hisilicon/Kconfig
++++ b/sound/soc/hisilicon/Kconfig
+@@ -30,6 +30,14 @@
+ 	  port 2, and it has no capture side in the V500 generation this part
+ 	  builds with.
+ 
++config SND_SOC_HI3798MV300_ADAC
++	tristate "Hi3798MV300 internal audio DAC"
++	depends on ARCH_HISI || COMPILE_TEST
++	select MFD_SYSCON
++	help
++	  Say Y here if you want the analog audio output of the HiSilicon
++	  Hi3798MV300. The DAC takes its samples from AIAO transmit port 1.
++
+ config SND_SOC_HISTB_AIAO_CARD
+ 	tristate "HiSTB AIAO Sound Card"
+ 	depends on ARCH_HISI || COMPILE_TEST
+diff --git a/sound/soc/hisilicon/Makefile b/sound/soc/hisilicon/Makefile
+--- a/sound/soc/hisilicon/Makefile
++++ b/sound/soc/hisilicon/Makefile
+@@ -3,3 +3,4 @@
+ obj-$(CONFIG_SND_SOC_HISTB_AIAO_I2S) += histb-aiao-i2s.o
+ obj-$(CONFIG_SND_SOC_HISTB_AIAO_CARD) += histb-aiao-card.o
+ obj-$(CONFIG_SND_SOC_HISTB_ADAC) += histb-adac.o
++obj-$(CONFIG_SND_SOC_HI3798MV300_ADAC) += hi3798mv300-adac.o
+diff --git a/sound/soc/hisilicon/hi3798mv300-adac.c b/sound/soc/hisilicon/hi3798mv300-adac.c
+new file mode 100644
+--- /dev/null
++++ b/sound/soc/hisilicon/hi3798mv300-adac.c
+@@ -0,0 +1,316 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * HiSilicon Hi3798MV300 internal audio DAC.
++ *
++ * The register facts and the power sequence come from the vendor SDK.
++ * The power sequence is slow, because it prevents a click on the output.
++ * Thus the DAC stays on, and a stream only controls the mute bits.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++/* Offsets in the peripheral controller */
++#define ADAC0			0x110
++#define  ADAC0_VOL_R		GENMASK(6, 0)
++#define  ADAC0_VOL_L		GENMASK(14, 8)
++#define  ADAC0_PATH_R		BIT(22)
++#define  ADAC0_PATH_L		BIT(23)
++#define  ADAC0_MUTE		GENMASK(29, 28)
++#define  ADAC0_PD		GENMASK(31, 30)
++#define ADAC1			0x114
++#define  ADAC1_ADJ_REFBF	GENMASK(2, 0)
++#define  ADAC1_ADJ_CTCM		GENMASK(4, 3)
++#define  ADAC1_ADJ_DAC		GENMASK(7, 5)
++#define  ADAC1_RATE		GENMASK(21, 19)
++#define  ADAC1_DATA_BITS	GENMASK(23, 22)
++#define ADAC2			0x160
++#define  ADAC2_PD_VREF		BIT(1)
++#define  ADAC2_CTCM_IBIAS_ON	BIT(2)
++#define  ADAC2_PD_CTCM		BIT(3)
++#define  ADAC2_PD_IBIAS		BIT(4)
++#define  ADAC2_MUTE_LINEOUT	BIT(5)
++#define  ADAC2_PD_DAC		GENMASK(7, 6)
++#define  ADAC2_POP_PU_PULLB	BIT(8)
++#define  ADAC2_POP_PULLOUT	BIT(9)
++#define  ADAC2_LOW_BIAS		BIT(10)
++#define  ADAC2_GAIN		GENMASK(15, 13)
++#define ADAC3			0x164
++#define  ADAC3_CHOP_BPS_LINEOUT	BIT(0)
++#define  ADAC3_RST_POP		BIT(5)
++#define  ADAC3_POP_DIS		BIT(6)
++#define  ADAC3_PD_CLKRAMP	BIT(7)
++#define  ADAC3_CP_DT_CTRL	GENMASK(11, 10)
++#define  ADAC3_CP_CLK_SEL	GENMASK(13, 12)
++#define  ADAC3_CP_EN_SOFT	BIT(14)
++#define  ADAC3_CP_PD		BIT(15)
++#define  ADAC3_CP_BUFFER_PD	BIT(16)
++#define  ADAC3_PD_LINEOUT	BIT(17)
++#define  ADAC3_MSEL		BIT(18)
++#define  ADAC3_RST		BIT(21)
++#define  ADAC3_CLKSEL		BIT(23)
++#define  ADAC3_CTRL7		GENMASK(31, 24)
++
++/* The vendor default. A higher code gives a lower volume. */
++#define ADAC_VOL_DEFAULT	0x06
++
++struct hi3798mv300_adac {
++	struct regmap *regmap;
++	struct clk *clk;
++	struct reset_control *rst;
++	struct gpio_desc *mute;
++};
++
++static void adac_power_up(struct hi3798mv300_adac *adac)
++{
++	struct regmap *map = adac->regmap;
++
++	regmap_set_bits(map, ADAC3, ADAC3_RST);
++	regmap_clear_bits(map, ADAC3, ADAC3_RST);
++	regmap_clear_bits(map, ADAC3, ADAC3_CLKSEL);
++	reset_control_assert(adac->rst);
++	udelay(10);
++	reset_control_deassert(adac->rst);
++	usleep_range(1000, 2000);
++
++	/* The digital mute stays on until a stream starts. */
++	regmap_update_bits(map, ADAC0,
++			   ADAC0_PD | ADAC0_MUTE | ADAC0_VOL_L | ADAC0_VOL_R |
++			   ADAC0_PATH_L | ADAC0_PATH_R,
++			   ADAC0_MUTE | ADAC0_PATH_R |
++			   FIELD_PREP(ADAC0_VOL_L, ADAC_VOL_DEFAULT) |
++			   FIELD_PREP(ADAC0_VOL_R, ADAC_VOL_DEFAULT));
++
++	regmap_update_bits(map, ADAC1,
++			   ADAC1_ADJ_REFBF | ADAC1_ADJ_CTCM | ADAC1_ADJ_DAC |
++			   ADAC1_DATA_BITS,
++			   FIELD_PREP(ADAC1_ADJ_REFBF, 2) |
++			   FIELD_PREP(ADAC1_ADJ_CTCM, 1) |
++			   FIELD_PREP(ADAC1_ADJ_DAC, 4));
++	regmap_set_bits(map, ADAC2, ADAC2_LOW_BIAS);
++	regmap_update_bits(map, ADAC2,
++			   ADAC2_PD_VREF | ADAC2_CTCM_IBIAS_ON | ADAC2_PD_CTCM |
++			   ADAC2_PD_IBIAS | ADAC2_PD_DAC,
++			   ADAC2_CTCM_IBIAS_ON);
++	regmap_update_bits(map, ADAC3,
++			   ADAC3_CTRL7 | ADAC3_CP_BUFFER_PD | ADAC3_CP_CLK_SEL |
++			   ADAC3_CP_DT_CTRL | ADAC3_PD_CLKRAMP |
++			   ADAC3_CHOP_BPS_LINEOUT,
++			   ADAC3_CP_BUFFER_PD | ADAC3_CHOP_BPS_LINEOUT |
++			   FIELD_PREP(ADAC3_CP_DT_CTRL, 3));
++
++	regmap_set_bits(map, ADAC2, ADAC2_POP_PU_PULLB);
++	regmap_set_bits(map, ADAC3, ADAC3_MSEL);
++	regmap_clear_bits(map, ADAC3, ADAC3_POP_DIS);
++	regmap_set_bits(map, ADAC2, ADAC2_POP_PULLOUT);
++	regmap_clear_bits(map, ADAC2, ADAC2_CTCM_IBIAS_ON);
++	regmap_clear_bits(map, ADAC3, ADAC3_RST_POP);
++	regmap_clear_bits(map, ADAC3, ADAC3_CP_BUFFER_PD);
++
++	/* Start the charge pump. */
++	regmap_update_bits(map, ADAC3, ADAC3_CP_EN_SOFT | ADAC3_CP_PD,
++			   ADAC3_CP_EN_SOFT);
++	msleep(200);
++	regmap_clear_bits(map, ADAC3, ADAC3_CP_EN_SOFT);
++	msleep(200);
++
++	regmap_clear_bits(map, ADAC3, ADAC3_PD_LINEOUT);
++	msleep(200);
++
++	regmap_clear_bits(map, ADAC2, ADAC2_POP_PULLOUT);
++	regmap_set_bits(map, ADAC2, ADAC2_CTCM_IBIAS_ON);
++	regmap_clear_bits(map, ADAC2, ADAC2_MUTE_LINEOUT);
++	regmap_set_bits(map, ADAC3, ADAC3_POP_DIS);
++	regmap_update_bits(map, ADAC2, ADAC2_GAIN, FIELD_PREP(ADAC2_GAIN, 2));
++}
++
++static void adac_power_down(struct hi3798mv300_adac *adac)
++{
++	struct regmap *map = adac->regmap;
++
++	regmap_clear_bits(map, ADAC2, ADAC2_GAIN);
++	regmap_set_bits(map, ADAC0, ADAC0_MUTE);
++	regmap_clear_bits(map, ADAC3, ADAC3_POP_DIS);
++	regmap_set_bits(map, ADAC2, ADAC2_POP_PULLOUT);
++	msleep(100);
++	regmap_set_bits(map, ADAC3, ADAC3_PD_LINEOUT);
++	msleep(200);
++	regmap_set_bits(map, ADAC2, ADAC2_PD_VREF);
++	msleep(200);
++	regmap_set_bits(map, ADAC2, ADAC2_PD_DAC);
++	regmap_set_bits(map, ADAC3,
++			ADAC3_CP_PD | ADAC3_CP_BUFFER_PD | ADAC3_CP_EN_SOFT);
++	regmap_set_bits(map, ADAC2, ADAC2_PD_CTCM | ADAC2_PD_IBIAS);
++	regmap_set_bits(map, ADAC2, ADAC2_MUTE_LINEOUT);
++	regmap_set_bits(map, ADAC3, ADAC3_RST_POP);
++	regmap_clear_bits(map, ADAC2, ADAC2_POP_PU_PULLB);
++	regmap_set_bits(map, ADAC0, ADAC0_PD);
++	regmap_set_bits(map, ADAC3, ADAC3_RST);
++	reset_control_assert(adac->rst);
++}
++
++static int adac_hw_params(struct snd_pcm_substream *substream,
++			  struct snd_pcm_hw_params *params,
++			  struct snd_soc_dai *dai)
++{
++	struct hi3798mv300_adac *adac = snd_soc_dai_get_drvdata(dai);
++	unsigned int rate = params_rate(params);
++	unsigned int sel;
++
++	if (rate <= 12000)
++		sel = 0;
++	else if (rate <= 24000)
++		sel = 1;
++	else if (rate <= 48000)
++		sel = 2;
++	else if (rate <= 96000)
++		sel = 3;
++	else
++		sel = 4;
++
++	return regmap_update_bits(adac->regmap, ADAC1, ADAC1_RATE,
++				  FIELD_PREP(ADAC1_RATE, sel));
++}
++
++static int adac_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
++{
++	struct hi3798mv300_adac *adac = snd_soc_dai_get_drvdata(dai);
++
++	if (mute)
++		gpiod_set_value_cansleep(adac->mute, 1);
++	regmap_update_bits(adac->regmap, ADAC0, ADAC0_MUTE,
++			   mute ? ADAC0_MUTE : 0);
++	if (!mute)
++		gpiod_set_value_cansleep(adac->mute, 0);
++
++	return 0;
++}
++
++static const struct snd_soc_dai_ops adac_dai_ops = {
++	.hw_params = adac_hw_params,
++	.mute_stream = adac_mute_stream,
++	.no_capture_mute = 1,
++};
++
++static struct snd_soc_dai_driver adac_dai = {
++	.name = "hi3798mv300-adac",
++	.playback = {
++		.stream_name = "ADAC Playback",
++		.channels_min = 2,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_8000_192000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.ops = &adac_dai_ops,
++};
++
++static const struct snd_kcontrol_new adac_controls[] = {
++	SOC_DOUBLE("Line Out Playback Volume", ADAC0, 8, 0, 0x7f, 1),
++};
++
++static const struct snd_soc_dapm_widget adac_widgets[] = {
++	SND_SOC_DAPM_OUTPUT("LINEOUT"),
++};
++
++static const struct snd_soc_dapm_route adac_routes[] = {
++	{ "LINEOUT", NULL, "ADAC Playback" },
++};
++
++static int adac_component_probe(struct snd_soc_component *component)
++{
++	struct hi3798mv300_adac *adac = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	snd_soc_component_init_regmap(component, adac->regmap);
++
++	ret = clk_prepare_enable(adac->clk);
++	if (ret)
++		return ret;
++	udelay(10);
++	adac_power_up(adac);
++
++	return 0;
++}
++
++static void adac_component_remove(struct snd_soc_component *component)
++{
++	struct hi3798mv300_adac *adac = snd_soc_component_get_drvdata(component);
++
++	gpiod_set_value_cansleep(adac->mute, 1);
++	adac_power_down(adac);
++	clk_disable_unprepare(adac->clk);
++}
++
++static const struct snd_soc_component_driver adac_component = {
++	.probe = adac_component_probe,
++	.remove = adac_component_remove,
++	.controls = adac_controls,
++	.num_controls = ARRAY_SIZE(adac_controls),
++	.dapm_widgets = adac_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(adac_widgets),
++	.dapm_routes = adac_routes,
++	.num_dapm_routes = ARRAY_SIZE(adac_routes),
++	.idle_bias_on = 1,
++	.use_pmdown_time = 1,
++	.endianness = 1,
++};
++
++static int adac_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct hi3798mv300_adac *adac;
++
++	adac = devm_kzalloc(dev, sizeof(*adac), GFP_KERNEL);
++	if (!adac)
++		return -ENOMEM;
++
++	/* The registers share a page with other peripheral settings. */
++	adac->regmap = syscon_node_to_regmap(dev->parent->of_node);
++	if (IS_ERR(adac->regmap))
++		return dev_err_probe(dev, PTR_ERR(adac->regmap), "no registers\n");
++
++	adac->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(adac->clk))
++		return dev_err_probe(dev, PTR_ERR(adac->clk), "no clock\n");
++
++	adac->rst = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(adac->rst))
++		return dev_err_probe(dev, PTR_ERR(adac->rst), "no reset\n");
++
++	/* An external amplifier can have its own mute line. */
++	adac->mute = devm_gpiod_get_optional(dev, "mute", GPIOD_OUT_HIGH);
++	if (IS_ERR(adac->mute))
++		return dev_err_probe(dev, PTR_ERR(adac->mute), "bad mute GPIO\n");
++
++	platform_set_drvdata(pdev, adac);
++
++	return devm_snd_soc_register_component(dev, &adac_component, &adac_dai, 1);
++}
++
++static const struct of_device_id adac_of_match[] = {
++	{ .compatible = "hisilicon,hi3798mv300-adac" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, adac_of_match);
++
++static struct platform_driver adac_driver = {
++	.probe = adac_probe,
++	.driver = {
++		.name = "hi3798mv300-adac",
++		.of_match_table = adac_of_match,
++	},
++};
++module_platform_driver(adac_driver);
++
++MODULE_DESCRIPTION("HiSilicon Hi3798MV300 internal audio DAC");
++MODULE_LICENSE("GPL");

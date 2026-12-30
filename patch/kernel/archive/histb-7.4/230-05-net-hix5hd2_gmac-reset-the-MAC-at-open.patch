@@ -1,0 +1,145 @@
+From e3353d1ba6095ebc44db7452ed605d04468556b4 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: Sat, 12 Dec 2026 06:25:00 +0800
+Subject: [PATCH 5/5] net: hix5hd2_gmac: reset the MAC at open
+
+hix5hd2_net_close() releases the ring buffers while the block still
+holds descriptors it has already fetched. On Hi3716cv200 the
+descriptors consumed at the next open carried the previous session's
+stamps and the received frames came up as slab garbage, indicating
+possible memory corruption.
+
+Closing the interface drains what the hardware still processes before
+the buffers are released: TX_RQ_WR is waited until it catches up with
+TX_BQ_RD (every fetched descriptor processed and written back), under
+a 100 ms cap, and then 30 ms of grace are given for the last writeback
+-- there is no closure to observe on the RX side, so the same grace
+covers it there. The vendor driver waits the same closure on its
+rate-change path before touching the MAC.
+
+What a soft stop cannot do is make the hardware drop the descriptors
+it keeps prefetching into its internal pipeline: they stay there
+across the close and across the driver freeing the ring memory, and
+the next open would configure queues on top of them. Pulse the MAC
+core reset at open, before any of the queues are configured again.
+The same concern is addressed by hisi_femac on its close path in
+commit d54b21d82430 ("net: hisilicon: hisi_femac: Stop
+the receiver before releasing the RX ring").
+
+The reset also clears the station address registers, which only
+ndo_set_mac_address() would program, so the open writes them back.
+
+Fixes: 57c5bc9ad7d7 ("net: hisilicon: add hix5hd2 mac driver")
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+---
+ drivers/net/ethernet/hisilicon/hix5hd2_gmac.c |   68 +++++++++++++++++++++----
+ 1 file changed, 58 insertions(+), 10 deletions(-)
+
+--- a/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
++++ b/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
+@@ -283,6 +283,46 @@ static inline void hix5hd2_mac_interface
+ 	reset_control_deassert(priv->mac_ifc_rst);
+ }
+ 
++static inline void hix5hd2_mac_core_reset(struct hix5hd2_priv *priv)
++{
++	if (!priv->mac_core_rst)
++		return;
++
++	reset_control_assert(priv->mac_core_rst);
++	reset_control_deassert(priv->mac_core_rst);
++}
++
++/* Resetting the block mid-transaction wedges the interconnect: the DMA
++ * engine is a bus master, and on Hi3716cv200 a close under TX flood
++ * silenced the whole system. TX is drainable to a closed form: once
++ * TX_RQ_WR catches up with TX_BQ_RD every descriptor the hardware
++ * fetched has been processed and written back, and with the queue
++ * stopped nothing new arrives. This must run while the port is still
++ * enabled -- a stopped engine never catches up. The RX side has no
++ * equivalent closure (the FQ prefetch keeps the read pointer lagging
++ * and an in-flight frame advances nothing until it completes); the
++ * number of descriptors it can owe is bounded by the fetch depth, and
++ * the caller's grace period covers that bounded tail.
++ */
++static void hix5hd2_wait_tx_drain(struct hix5hd2_priv *priv)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(100);
++	u32 done, fetched;
++
++	while (time_before(jiffies, end)) {
++		fetched = readl_relaxed(priv->base + TX_BQ_RD_ADDR);
++		done = readl_relaxed(priv->base + TX_RQ_WR_ADDR);
++		if (done == fetched)
++			return;
++		usleep_range(50, 100);
++	}
++
++	dev_warn(priv->dev,
++		 "tx drain timeout, fetched=%#x done=%#x rx_bq_wr=%#x\n",
++		 fetched, done,
++		 readl_relaxed(priv->base + RX_BQ_WR_ADDR));
++}
++
+ static void hix5hd2_config_port(struct net_device *dev, u32 speed, u32 duplex)
+ {
+ 	struct hix5hd2_priv *priv = netdev_priv(dev);
+@@ -848,6 +888,12 @@ static int hix5hd2_net_open(struct net_d
+ 		return ret;
+ 	}
+ 
++	/* Expel the descriptors the block kept prefetching across the
++	 * close, before any of the configuration below brings the queues
++	 * back up: a soft stop cannot make the hardware drop them.
++	 */
++	hix5hd2_mac_core_reset(priv);
++
+ 	phy = of_phy_connect(dev, priv->phy_node,
+ 			     &hix5hd2_adjust_link, 0, priv->phy_mode);
+ 	if (!phy) {
+@@ -858,6 +904,7 @@ static int hix5hd2_net_open(struct net_d
+ 
+ 	phy_start(phy);
+ 	hix5hd2_hw_init(priv);
++	hix5hd2_hw_set_mac_addr(dev);
+ 	hix5hd2_rx_refill(priv);
+ 
+ 	netdev_reset_queue(dev);
+@@ -874,10 +921,20 @@ static int hix5hd2_net_close(struct net_
+ {
+ 	struct hix5hd2_priv *priv = netdev_priv(dev);
+ 
++	netif_stop_queue(dev);
++	hix5hd2_wait_tx_drain(priv);
+ 	hix5hd2_port_disable(priv);
+ 	hix5hd2_irq_disable(priv);
+ 	napi_disable(&priv->napi);
+-	netif_stop_queue(dev);
++
++	/* The vendor driver gives the last descriptor writeback 30 ms of
++	 * grace before touching the MAC on its rate-change path; there is
++	 * no closure to observe on the RX side, so the same grace covers
++	 * the release here. The descriptors the block still prefetches
++	 * are expelled by the reset at open, before the queues are
++	 * configured again.
++	 */
++	msleep(30);
+ 	hix5hd2_free_dma_desc_rings(priv);
+ 
+ 	if (dev->phydev) {
+@@ -1058,15 +1115,6 @@ static void hix5hd2_destroy_sg_desc_queu
+ 	}
+ }
+ 
+-static inline void hix5hd2_mac_core_reset(struct hix5hd2_priv *priv)
+-{
+-	if (!priv->mac_core_rst)
+-		return;
+-
+-	reset_control_assert(priv->mac_core_rst);
+-	reset_control_deassert(priv->mac_core_rst);
+-}
+-
+ static void hix5hd2_sleep_us(u32 time_us)
+ {
+ 	u32 time_ms;

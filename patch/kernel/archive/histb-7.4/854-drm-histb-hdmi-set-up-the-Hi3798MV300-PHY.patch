@@ -1,0 +1,300 @@
+Subject: [PATCH] drm/histb: hdmi: set up the Hi3798MV300 PHY
+
+The HDMI output uses the clock dividers and signal levels for this SoC.
+The register facts come from the vendor SDK.
+---
+diff --git a/drivers/gpu/drm/histb/histb-hdmi.c b/drivers/gpu/drm/histb/histb-hdmi.c
+--- a/drivers/gpu/drm/histb/histb-hdmi.c
++++ b/drivers/gpu/drm/histb/histb-hdmi.c
+@@ -241,6 +241,15 @@
+ 	{    340001, 4, 0, 0, PHY_RATIO_1_40_L, 0x00, true,  },
+ };
+ 
++/* The Hi3798MV300 uses the interpolated rows of the vendor SDK. */
++static const struct histb_hdmi_phy_cfg histb_hdmi_mv300_phy_cfgs[] = {
++	{     25000, 9, 7, 3, PHY_RATIO_1_10_L, 0x1f, false, },
++	{     50001, 9, 3, 2, PHY_RATIO_1_10_L, 0x1f, false, },
++	{    100001, 9, 1, 1, PHY_RATIO_1_10_L, 0x1f, false, },
++	{    200001, 9, 0, 0, PHY_RATIO_1_10_L, 0x1f, false, },
++	{    340001, 4, 0, 0, PHY_RATIO_1_40_L, 0x00, true,  },
++};
++
+ /*
+  * DDC: the transmitter's own I2C master, which the SDK names PWD.
+  *
+@@ -329,6 +338,7 @@
+ 	struct reset_control *resets;
+ 	struct histb_hdmi_ddc ddc;
+ 	unsigned int audio_tmds_khz;
++	bool is_mv300;
+ 	struct drm_bridge bridge;
+ };
+ 
+@@ -357,19 +367,175 @@
+ 	writel_relaxed(val, hdmi->phy + offset);
+ }
+ 
+-static const struct histb_hdmi_phy_cfg *histb_hdmi_phy_cfg(u32 khz)
++static const struct histb_hdmi_phy_cfg *
++histb_hdmi_phy_cfg(struct histb_hdmi *hdmi, u32 khz)
+ {
++	const struct histb_hdmi_phy_cfg *cfgs = hdmi->is_mv300 ?
++		histb_hdmi_mv300_phy_cfgs : histb_hdmi_phy_cfgs;
++	unsigned int num = hdmi->is_mv300 ?
++		ARRAY_SIZE(histb_hdmi_mv300_phy_cfgs) :
++		ARRAY_SIZE(histb_hdmi_phy_cfgs);
+ 	const struct histb_hdmi_phy_cfg *best = NULL;
+ 	unsigned int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(histb_hdmi_phy_cfgs); i++)
+-		if (khz >= histb_hdmi_phy_cfgs[i].min_khz)
+-			best = &histb_hdmi_phy_cfgs[i];
++	for (i = 0; i < num; i++)
++		if (khz >= cfgs[i].min_khz)
++			best = &cfgs[i];
+ 
+ 	return best;
+ }
+ 
+ /*
++ * Hi3798MV300 output stage. The register facts come from the vendor SDK.
++ * The three data lanes always use the same settings.
++ */
++#define PHY_DPHY_RST		0x0010
++#define  DPHY_SRST_REQ		BIT(0)
++#define PHY_INSSC_SET		0x0000
++#define  INSSC_PLLFB_MASH111	BIT(30)
++#define  INSSC_BYPASS		BIT(31)
++#define PHY_DRV_IMAIN		0x0068
++#define  IMAIN_CLK		GENMASK(5, 0)
++#define  IMAIN_D0		GENMASK(11, 6)
++#define  IMAIN_D1		GENMASK(17, 12)
++#define  IMAIN_D2		GENMASK(23, 18)
++#define  IMAIN_DE_CLK		GENMASK(29, 24)
++#define PHY_DRV_IPRE		0x006c
++#define  IPRE_DE_D0		GENMASK(5, 0)
++#define  IPRE_DE_D1		GENMASK(11, 6)
++#define  IPRE_DE_D2		GENMASK(17, 12)
++#define PHY_DRV_RPRE		0x0074
++#define  RPRE_CAP_CLK		GENMASK(8, 6)
++#define  RPRE_CAP_D0		GENMASK(11, 9)
++#define  RPRE_CAP_D1		GENMASK(14, 12)
++#define  RPRE_CAP_D2		GENMASK(17, 15)
++#define  RPRE_CAP_EN		BIT(2)
++#define PHY_RTERM		0x0078
++#define  RTERM_CLK		GENMASK(7, 0)
++#define  RTERM_D0		GENMASK(15, 8)
++#define  RTERM_D1		GENMASK(23, 16)
++#define  RTERM_D2		GENMASK(31, 24)
++#define PHY_TEST_CTRL		0x0080
++#define  TEST_VCM		GENMASK(15, 0)
++#define  TEST_VCM_MV300		0x51
++#define PHY_TXPLL_CTRL		0x008c
++#define  TXPLL_LOOP_DIV		GENMASK(11, 5)
++#define  TXPLL_CHARGE_PUMP	GENMASK(17, 14)
++
++/**
++ * struct histb_hdmi_drive - output stage settings for one TMDS clock range
++ * @max_khz: highest TMDS clock of the range
++ * @main_clk: clock lane current, in 0.5 mA steps
++ * @main_data: data lane current, in 0.5 mA steps
++ * @de_clk: clock lane de-emphasis current, 0 turns it off
++ * @de_data: data lane de-emphasis current, 0 turns it off
++ * @cap: feed-through capacitor delay code, with its enable bit
++ * @rterm_clk: clock lane termination
++ * @rterm_data: data lane termination
++ * @rterm_pd: termination power-down bits, two for each lane
++ */
++struct histb_hdmi_drive {
++	u32 max_khz;
++	u8 main_clk;
++	u8 main_data;
++	u8 de_clk;
++	u8 de_data;
++	u8 cap;
++	u8 rterm_clk;
++	u8 rterm_data;
++	u8 rterm_pd;
++};
++
++static const struct histb_hdmi_drive histb_hdmi_mv300_drive[] = {
++	{ 100000, 22, 28, 0, 0, 1,               0x60, 0x20, 0x01 },
++	{ 165000, 22, 29, 0, 3, 0,               0x60, 0x20, 0x01 },
++	{ 340000, 22, 30, 0, 3, 2 | RPRE_CAP_EN, 0x60, 0x20, 0x01 },
++	{ 600000, 24, 37, 2, 2, 1,               0x80, 0x80, 0x55 },
++};
++
++/* The current code has gaps. This function skips them. */
++static u32 histb_hdmi_current_code(u32 steps)
++{
++	if (steps >= 32)
++		return steps + 20;
++	if (steps >= 28)
++		return steps + 16;
++	if (steps >= 16)
++		return steps + 4;
++	return steps;
++}
++
++static void histb_hdmi_phy_rmw(struct histb_hdmi *hdmi, u32 offset, u32 mask,
++			       u32 val)
++{
++	histb_hdmi_phy_write(hdmi, offset,
++			     (histb_hdmi_phy_read(hdmi, offset) & ~mask) | val);
++}
++
++static void histb_hdmi_mv300_reset(struct histb_hdmi *hdmi)
++{
++	histb_hdmi_phy_rmw(hdmi, PHY_INSSC_SET, 0,
++			   INSSC_BYPASS | INSSC_PLLFB_MASH111);
++	histb_hdmi_phy_rmw(hdmi, PHY_TXPLL_CTRL,
++			   TXPLL_LOOP_DIV | TXPLL_CHARGE_PUMP,
++			   FIELD_PREP(TXPLL_LOOP_DIV, 0x20) |
++			   FIELD_PREP(TXPLL_CHARGE_PUMP, 3));
++	histb_hdmi_phy_rmw(hdmi, PHY_DPHY_RST, 0, DPHY_SRST_REQ);
++	udelay(10);
++	histb_hdmi_phy_rmw(hdmi, PHY_DPHY_RST, DPHY_SRST_REQ, 0);
++	usleep_range(1000, 1200);
++}
++
++static void histb_hdmi_mv300_set_drive(struct histb_hdmi *hdmi, u32 khz)
++{
++	const struct histb_hdmi_drive *drv = histb_hdmi_mv300_drive;
++	u32 main, de, de_pd;
++
++	while (khz > drv->max_khz &&
++	       drv < &histb_hdmi_mv300_drive[ARRAY_SIZE(histb_hdmi_mv300_drive) - 1])
++		drv++;
++
++	main = histb_hdmi_current_code(drv->main_data);
++	de = histb_hdmi_current_code(drv->de_data);
++
++	histb_hdmi_phy_rmw(hdmi, PHY_DRV_IMAIN,
++			   IMAIN_CLK | IMAIN_D0 | IMAIN_D1 | IMAIN_D2 |
++			   IMAIN_DE_CLK,
++			   FIELD_PREP(IMAIN_CLK,
++				      histb_hdmi_current_code(drv->main_clk)) |
++			   FIELD_PREP(IMAIN_D0, main) |
++			   FIELD_PREP(IMAIN_D1, main) |
++			   FIELD_PREP(IMAIN_D2, main) |
++			   FIELD_PREP(IMAIN_DE_CLK,
++				      histb_hdmi_current_code(drv->de_clk)));
++	histb_hdmi_phy_rmw(hdmi, PHY_DRV_IPRE,
++			   IPRE_DE_D0 | IPRE_DE_D1 | IPRE_DE_D2,
++			   FIELD_PREP(IPRE_DE_D0, de) |
++			   FIELD_PREP(IPRE_DE_D1, de) |
++			   FIELD_PREP(IPRE_DE_D2, de));
++	histb_hdmi_phy_rmw(hdmi, PHY_DRV_RPRE,
++			   RPRE_CAP_CLK | RPRE_CAP_D0 | RPRE_CAP_D1 |
++			   RPRE_CAP_D2,
++			   FIELD_PREP(RPRE_CAP_CLK, drv->cap) |
++			   FIELD_PREP(RPRE_CAP_D0, drv->cap) |
++			   FIELD_PREP(RPRE_CAP_D1, drv->cap) |
++			   FIELD_PREP(RPRE_CAP_D2, drv->cap));
++	histb_hdmi_phy_write(hdmi, PHY_RTERM,
++			     FIELD_PREP(RTERM_CLK, drv->rterm_clk) |
++			     FIELD_PREP(RTERM_D0, drv->rterm_data) |
++			     FIELD_PREP(RTERM_D1, drv->rterm_data) |
++			     FIELD_PREP(RTERM_D2, drv->rterm_data));
++	histb_hdmi_phy_rmw(hdmi, PHY_TEST_CTRL, TEST_VCM,
++			   FIELD_PREP(TEST_VCM, TEST_VCM_MV300));
++
++	/* A lane with no de-emphasis current keeps that stage off. */
++	de_pd = (drv->de_clk ? 0 : BIT(0)) | (drv->de_data ? 0 : GENMASK(3, 1));
++	histb_hdmi_phy_rmw(hdmi, PHY_TOP_PD, PHY_GC_PD_DE | PHY_GC_PD_RTERM,
++			   FIELD_PREP(PHY_GC_PD_DE, de_pd) |
++			   FIELD_PREP(PHY_GC_PD_RTERM, drv->rterm_pd));
++}
++
++/*
+  * Bring the PHY up for one mode. The order is the vendor's and the board shows
+  * what it leaves behind: divider fields first, then a wait, then a pulse of the
+  * PHY's soft reset, then the interpolation and pattern fields, then the loop
+@@ -381,7 +547,7 @@
+  * derives yet.
+  */
+ static int histb_hdmi_set_phy(struct histb_hdmi *hdmi,
+-			       const struct histb_hdmi_phy_cfg *cfg)
++			       const struct histb_hdmi_phy_cfg *cfg, u32 khz)
+ {
+ 	u32 val;
+ 	int ret;
+@@ -422,6 +588,9 @@
+ 			     PHY_PD_BIST | PHY_PD_DE | PHY_PD_RTERM |
+ 			     FIELD_PREP(PHY_DIVSEL, cfg->divsel));
+ 
++	if (hdmi->is_mv300)
++		histb_hdmi_mv300_reset(hdmi);
++
+ 	histb_hdmi_phy_write(hdmi, PHY_AFIFO_CLK,
+ 			     FIELD_PREP(AFIFO_DATA_CLK_L, cfg->clk_l));
+ 	val = histb_hdmi_phy_read(hdmi, PHY_AFIFO_DATA_SEL);
+@@ -439,6 +608,9 @@
+ 	histb_hdmi_phy_write(hdmi, PHY_FBSSC_SET, val | FBSSC_SET_LOAD);
+ 	histb_hdmi_phy_write(hdmi, PHY_FBSSC_SET, val);
+ 
++	if (hdmi->is_mv300)
++		histb_hdmi_mv300_set_drive(hdmi, khz);
++
+ 	return readl_relaxed_poll_timeout(hdmi->phy + PHY_PLL_LOCK_STATUS, val,
+ 					  (val & PHY_CLK_LOCK) &&
+ 					  (val & PHY_CLK_FB_EXIST), 100, 20000);
+@@ -457,7 +629,7 @@
+ {
+ 	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+ 
+-	if (!histb_hdmi_phy_cfg(mode->clock))
++	if (!histb_hdmi_phy_cfg(hdmi, mode->clock))
+ 		return MODE_CLOCK_RANGE;
+ 
+ 	if (mode->clock > HISTB_HDMI_MAX_KHZ)
+@@ -502,9 +674,10 @@
+ 				   struct drm_crtc_state *crtc_state,
+ 				   struct drm_connector_state *conn_state)
+ {
++	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+ 	const struct drm_display_mode *mode = &crtc_state->mode;
+ 
+-	if (!histb_hdmi_phy_cfg(mode->clock) || mode->clock > HISTB_HDMI_MAX_KHZ)
++	if (!histb_hdmi_phy_cfg(hdmi, mode->clock) || mode->clock > HISTB_HDMI_MAX_KHZ)
+ 		return -EINVAL;
+ 
+ 	/* The converter always produces limited-range YCbCr. */
+@@ -531,7 +704,7 @@
+ 	int ret;
+ 
+ 	mode = &bridge->encoder->crtc->state->adjusted_mode;
+-	cfg = histb_hdmi_phy_cfg(mode->clock);
++	cfg = histb_hdmi_phy_cfg(hdmi, mode->clock);
+ 	if (!cfg) {
+ 		drm_err(drm, "no HDMI PHY setting for %u kHz\n", mode->clock);
+ 		return;
+@@ -569,7 +742,7 @@
+ 	 */
+ 	histb_hdmi_write(hdmi, TX_PWD_RST_CTRL, TX_PWD_HELD);
+ 
+-	ret = histb_hdmi_set_phy(hdmi, cfg);
++	ret = histb_hdmi_set_phy(hdmi, cfg, mode->clock);
+ 	if (ret) {
+ 		drm_err(drm, "HDMI PHY did not lock for %u kHz: %d\n",
+ 			mode->clock, ret);
+@@ -604,8 +777,8 @@
+ 	 * is what makes the clock come out at 148.5 MHz.
+ 	 */
+ 	histb_hdmi_write(hdmi, VIDEO_DATA_ALIGN,
+-			 mode->clock > 100000 ? DATA_ALIGN_PXL_DIV :
+-						0);
++			 !hdmi->is_mv300 && mode->clock > 100000 ?
++			 DATA_ALIGN_PXL_DIV : 0);
+ 	histb_hdmi_write(hdmi, TIMING_GEN_CTRL,
+ 			 histb_hdmi_read(hdmi, TIMING_GEN_CTRL) & ~TG_GEN_EN);
+ 	histb_hdmi_write(hdmi, VIDEO_PATH_CTRL, 0);
+@@ -1452,6 +1625,8 @@
+ 	if (IS_ERR(hdmi->regs))
+ 		return PTR_ERR(hdmi->regs);
+ 
++	hdmi->is_mv300 = of_device_is_compatible(pdev->dev.of_node,
++						 "hisilicon,hi3798mv300-hdmi");
+ 	hdmi->phy = devm_platform_ioremap_resource_byname(pdev, "phy");
+ 	if (IS_ERR(hdmi->phy))
+ 		return PTR_ERR(hdmi->phy);

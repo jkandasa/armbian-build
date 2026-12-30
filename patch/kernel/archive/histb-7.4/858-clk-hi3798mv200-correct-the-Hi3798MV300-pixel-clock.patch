@@ -1,0 +1,193 @@
+Subject: [PATCH] clk: hi3798mv200: correct the Hi3798MV300 pixel clock
+
+The pixel clock runs at the requested rate, not at half of it.
+The display PLL also gives the HDMI PHY the reference that it needs.
+---
+diff --git a/drivers/clk/hisilicon/crg-hi3798mv200.c b/drivers/clk/hisilicon/crg-hi3798mv200.c
+--- a/drivers/clk/hisilicon/crg-hi3798mv200.c
++++ b/drivers/clk/hisilicon/crg-hi3798mv200.c
+@@ -644,6 +644,9 @@
+ #define  CRG54_CLK_DIV_1		3
+ #define  CRG54_CLK_DIV_2		0
+ #define  CRG54_CLK_DIV_4		1
++#define CRG211				0x34c
++#define  CRG211_VDP_CLK_DIV		GENMASK(28, 24)
++#define  CRG211_VDP_CLK_DIV_4		3
+ #define  HD_PIX_VCO_MIN			800000000
+ #define  HD_PIX_VCO_MAX			2400000000
+ #define  HD_PIX_FBDIV_MIN		16
+@@ -661,6 +664,8 @@
+ 	u32		applied_pll10;
+ 	u32		applied_pll11;
+ 	u32		applied_div;
++	void __iomem	*crg211;
++	bool		is_mv300;
+ };
+ 
+ #define to_hi3798mv200_hd_pix_clock(_hw) \
+@@ -691,6 +696,19 @@
+ 	{ 4, CRG54_CLK_DIV_4 },
+ };
+ 
++/*
++ * On the Hi3798MV300 the divider in CRG211 is also in the pixel clock path:
++ * pixel clock = FPLL / (vdp_clk_div + 1) / 2 / channel divider. The bootloader
++ * changes vdp_clk_div with its video mode, so this driver sets it to 3.
++ *
++ * The HDMI PHY takes its reference from the same FPLL. Its divider table needs
++ * the FPLL output at 8, 16 or 32 times the pixel clock.
++ */
++static unsigned int hi3798mv200_hd_pix_prediv(bool is_mv300)
++{
++	return is_mv300 ? 2 * (CRG211_VDP_CLK_DIV_4 + 1) : 4;
++}
++
+ static unsigned long hi3798mv200_hd_pix_div_value(u32 field)
+ {
+ 	switch (FIELD_GET(CRG54_VO_HD_CLK_DIV, field)) {
+@@ -709,13 +727,15 @@
+  */
+ static int hi3798mv200_hd_pix_solve_div(unsigned long rate, unsigned long ref,
+ 					unsigned long div, u32 div_code,
++					bool is_mv300,
+ 					struct hi3798mv200_hd_pix_cfg *cfg)
+ {
+ 	unsigned int i, j, k;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hi3798mv200_hd_pix_postdivs); i++) {
+ 		unsigned int postdiv = hi3798mv200_hd_pix_postdivs[i];
+-		u64 vco = (u64)rate * 4 * div * postdiv;
++		u64 vco = (u64)rate * hi3798mv200_hd_pix_prediv(is_mv300) *
++			  div * postdiv;
+ 		unsigned long postdiv1 = 0, postdiv2 = 0;
+ 
+ 		if (vco <= HD_PIX_VCO_MIN || vco >= HD_PIX_VCO_MAX)
+@@ -755,7 +775,7 @@
+ }
+ 
+ static int hi3798mv200_hd_pix_try(unsigned long rate, unsigned long ref,
+-				  struct hi3798mv200_hd_pix_cfg *cfg)
++				  bool is_mv300, struct hi3798mv200_hd_pix_cfg *cfg)
+ {
+ 	unsigned int i;
+ 
+@@ -768,8 +788,12 @@
+ 	for (i = 0; i < ARRAY_SIZE(hi3798mv200_hd_pix_divs); i++) {
+ 		const struct hi3798mv200_hd_pix_div *div = &hi3798mv200_hd_pix_divs[i];
+ 
++		if (is_mv300 && div->value != (rate > 100000000 ? 1 :
++					       rate > 50000000 ? 2 : 4))
++			continue;
++
+ 		if (!hi3798mv200_hd_pix_solve_div(rate, ref, div->value,
+-						  div->code, cfg))
++						  div->code, is_mv300, cfg))
+ 			return 0;
+ 	}
+ 
+@@ -777,7 +801,7 @@
+ }
+ 
+ static int hi3798mv200_hd_pix_solve(unsigned long rate, unsigned long ref,
+-				    struct hi3798mv200_hd_pix_cfg *cfg)
++				    bool is_mv300, struct hi3798mv200_hd_pix_cfg *cfg)
+ {
+ 	unsigned long tol;
+ 	unsigned int off;
+@@ -785,7 +809,11 @@
+ 	if (!rate || !ref)
+ 		return -EINVAL;
+ 
+-	if (!hi3798mv200_hd_pix_try(rate, ref, cfg))
++	/* The divider table of the Hi3798MV300 ends at 200 MHz here. */
++	if (is_mv300 && rate > 200000000)
++		return -EINVAL;
++
++	if (!hi3798mv200_hd_pix_try(rate, ref, is_mv300, cfg))
+ 		return 0;
+ 
+ 	/*
+@@ -796,9 +824,10 @@
+ 	 */
+ 	tol = rate * HD_PIX_DIFF_MAX / 10000;
+ 	for (off = 1000; off <= tol; off += 1000) {
+-		if (!hi3798mv200_hd_pix_try(rate + off, ref, cfg))
++		if (!hi3798mv200_hd_pix_try(rate + off, ref, is_mv300, cfg))
+ 			return 0;
+-		if (rate > off && !hi3798mv200_hd_pix_try(rate - off, ref, cfg))
++		if (rate > off &&
++		    !hi3798mv200_hd_pix_try(rate - off, ref, is_mv300, cfg))
+ 			return 0;
+ 	}
+ 
+@@ -810,6 +839,7 @@
+ {
+ 	struct hi3798mv200_hd_pix_clock *clk = to_hi3798mv200_hd_pix_clock(hw);
+ 	unsigned long postdiv1, postdiv2, refdiv;
++	unsigned int prediv = hi3798mv200_hd_pix_prediv(clk->is_mv300);
+ 	u32 pll10 = readl_relaxed(clk->pll10);
+ 	u32 pll11 = readl_relaxed(clk->pll11);
+ 	u64 num, den;
+@@ -820,10 +850,15 @@
+ 	if (!parent_rate || !postdiv1 || !postdiv2 || !refdiv)
+ 		return 0;
+ 
++	if (clk->is_mv300)
++		prediv = 2 * (FIELD_GET(CRG211_VDP_CLK_DIV,
++					readl_relaxed(clk->crg211)) + 1);
++
+ 	num = (u64)parent_rate *
+ 	      (((u64)FIELD_GET(PLL11_FBDIV, pll11) << 24) +
+ 	       FIELD_GET(PLL10_FRAC, pll10));
+-	den = (u64)refdiv * postdiv1 * postdiv2 * 4 *
++	den = (u64)refdiv * postdiv1 * postdiv2 *
++	      prediv *
+ 	      hi3798mv200_hd_pix_div_value(readl_relaxed(clk->crg54));
+ 
+ 	return div64_u64(num, den << 24);
+@@ -832,10 +867,12 @@
+ static int hi3798mv200_hd_pix_determine_rate(struct clk_hw *hw,
+ 					    struct clk_rate_request *req)
+ {
++	struct hi3798mv200_hd_pix_clock *clk = to_hi3798mv200_hd_pix_clock(hw);
+ 	struct hi3798mv200_hd_pix_cfg cfg;
+ 	int ret;
+ 
+-	ret = hi3798mv200_hd_pix_solve(req->rate, req->best_parent_rate, &cfg);
++	ret = hi3798mv200_hd_pix_solve(req->rate, req->best_parent_rate,
++				       clk->is_mv300, &cfg);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -861,6 +898,12 @@
+ 			~(PLL11_DSMPD | PLL11_REFDIV | PLL11_FBDIV)) |
+ 		       cfg->pll11, clk->pll11);
+ 
++	if (clk->is_mv300)
++		writel_relaxed((readl_relaxed(clk->crg211) &
++				~CRG211_VDP_CLK_DIV) |
++			       FIELD_PREP(CRG211_VDP_CLK_DIV,
++					  CRG211_VDP_CLK_DIV_4), clk->crg211);
++
+ 	writel_relaxed((readl_relaxed(clk->crg54) &
+ 			~(CRG54_VO_HD_CLK_SEL | CRG54_VO_HD_CLK_DIV)) |
+ 		       CRG54_VO_HD_CLK_SEL | cfg->div, clk->crg54);
+@@ -893,7 +936,7 @@
+ 		return 0;
+ 	}
+ 
+-	ret = hi3798mv200_hd_pix_solve(rate, parent_rate, &cfg);
++	ret = hi3798mv200_hd_pix_solve(rate, parent_rate, clk->is_mv300, &cfg);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -970,6 +1013,9 @@
+ 	clk->pll10 = base + CRG_PLL10;
+ 	clk->pll11 = base + CRG_PLL11;
+ 	clk->crg54 = base + CRG54;
++	clk->crg211 = base + CRG211;
++	clk->is_mv300 = of_device_is_compatible(dev->of_node,
++						"hisilicon,hi3798mv300-crg");
+ 
+ 	return devm_clk_register(dev, &clk->hw);
+ }

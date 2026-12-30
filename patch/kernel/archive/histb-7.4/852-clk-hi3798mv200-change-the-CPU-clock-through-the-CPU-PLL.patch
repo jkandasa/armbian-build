@@ -1,0 +1,246 @@
+From: Hataketsu <hunganh.dev@gmail.com>
+Subject: [PATCH] clk: hi3798mv200: change the CPU clock through the CPU PLL
+
+The CPU clock now changes to the rate that cpufreq requests.
+Origin: patch 0010 of https://github.com/hataketsu/hi3798mv300-mainline
+License: GPL-2.0. Adapted to the histb clock driver.
+The maximum is 1.35 GHz for a turbo OPP.
+
+Signed-off-by: Hataketsu <hunganh.dev@gmail.com>
+---
+diff --git a/drivers/clk/hisilicon/crg-hi3798mv200.c b/drivers/clk/hisilicon/crg-hi3798mv200.c
+index 3e2a8fc..eb7dfd7 100644
+--- a/drivers/clk/hisilicon/crg-hi3798mv200.c
++++ b/drivers/clk/hisilicon/crg-hi3798mv200.c
+@@ -10,6 +10,7 @@
+ #include <dt-bindings/clock/hisilicon,hi3798mv200-sysctrl.h>
+ #include <linux/bitfield.h>
+ #include <linux/clk-provider.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+@@ -133,8 +134,9 @@ static struct hisi_mux_clock hi3798mv200_mux_clks[] = {
+ 		0, 0x58, 8, 2, 0, mux_table_2bit_pattern1, },
+ 	{ HI3798MV200_MDE3_BUS_CLK, "clk_mde3_bus", mde3_bus_mux_p, ARRAY_SIZE(mde3_bus_mux_p),
+ 		0, 0x58, 10, 1, 0, mux_table_1bit, },
++	/* The select field does not change the CPU clock. Only the PLL does. */
+ 	{ HI3798MV200_CPU_CLK, "clk_cpu", cpu_mux_p, ARRAY_SIZE(cpu_mux_p),
+-		CLK_SET_RATE_PARENT, 0x48, 0, 3, CLK_MUX_ROUND_CLOSEST, cpu_mux_table },
++		CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT, 0x48, 0, 3, CLK_MUX_ROUND_CLOSEST, cpu_mux_table },
+ 	{ HI3798MV200_EMMC_CLK_SEL, "mmc_mux", mmc_mux_p, ARRAY_SIZE(mmc_mux_p),
+ 		0, 0xa0, 8, 3, CLK_MUX_ROUND_CLOSEST, mmc_mux_table, },
+ 	{ HI3798MV200_COMBPHY_REFCLK_SEL, "combphy_mux", comphy_mux_p,
+@@ -971,7 +973,7 @@ static struct clk *hi3798mv200_clk_register_hd_pix(struct device *dev,
+ }
+ 
+ static const struct hisi_pll_clock hi3798mv200_plls[] = {
+-	{ HI3798MV200_APLL_CLK, "apll", "clk_osc", CLK_IS_CRITICAL, 0x0 },
++	/* apll is the CPU PLL. hi3798mv200_register_cpu_pll() registers it. */
+ 	/*
+ 	 * bpll is not marked critical. It feeds the PCIe/ComboPHY 100 MHz
+ 	 * reference, which a boot loader may leave unprogrammed on a board that
+@@ -1001,6 +1003,192 @@ static const struct hisi_pll_clock hi3798mv200_plls[] = {
+ 	{ HI3798MV200_QPLL_CLK, "qpll", "clk_osc", CLK_IS_CRITICAL, 0x38 },
+ };
+ 
++/*
++ * The CPU PLL is retuned rather than rewritten. Poking the PLL config
++ * registers directly -- which is what the generic hisi_pll set_rate does --
++ * changes what the clock framework believes and nothing else; the cores keep
++ * running at whatever the tune registers were left holding. The sequence
++ * below is the one the vendor driver uses, from mpu_clk_set_rate() in
++ * source/msp/drv/pm/pm_v200/clock_mpu.c of the HiSTBLinuxV100R005C00 BSP.
++ *
++ * rate = fbdiv * parent / (postdiv1 * postdiv2 * refdiv)
++ */
++#define HI3798MV200_PLL_CFG0		0x000	/* postdiv1 [26:24], postdiv2 [30:28] */
++#define HI3798MV200_PLL_CFG1		0x004	/* refdiv [17:12], fbdiv [11:0] */
++#define HI3798MV200_TUNE_INT		0x1a4	/* CRG105 */
++#define HI3798MV200_TUNE_FRAC		0x1a8	/* CRG106 */
++#define HI3798MV200_TUNE_STEP_INT	0x1ac	/* CRG107 */
++#define HI3798MV200_TUNE_STEP_FRAC	0x1b0	/* CRG108 */
++#define HI3798MV200_TUNE_CTRL		0x1b4	/* CRG109 */
++#define HI3798MV200_TUNE_STAT		0x294	/* CRG165 */
++
++#define HI3798MV200_TUNE_MODE		BIT(2)
++#define HI3798MV200_TUNE_EN		BIT(3)
++#define HI3798MV200_TUNE_BUSY		BIT(13)
++#define HI3798MV200_FBDIV_MASK		GENMASK(11, 0)
++
++/*
++ * The CPU shares its supply rail with the SoC core on this board and nothing
++ * in mainline drives the PWM that sets it, so the voltage stays wherever the
++ * bootloader left it -- 1.09 V, chosen for the 1.2 GHz it also programmed.
++ * Running faster needs a test on each board. The device tree sets the normal
++ * limit. The upper bound here allows a turbo OPP of 1.35 GHz.
++ */
++#define HI3798MV200_CPU_RATE_MIN	400000000UL
++#define HI3798MV200_CPU_RATE_MAX	1350000000UL
++
++struct hi3798mv200_cpu_pll {
++	struct clk_hw hw;
++	void __iomem *base;
++};
++
++#define to_cpu_pll(_hw) container_of(_hw, struct hi3798mv200_cpu_pll, hw)
++
++static unsigned int cpu_pll_div(struct hi3798mv200_cpu_pll *pll)
++{
++	u32 cfg0 = readl(pll->base + HI3798MV200_PLL_CFG0);
++	u32 cfg1 = readl(pll->base + HI3798MV200_PLL_CFG1);
++	unsigned int postdiv1 = (cfg0 >> 24) & 0x7;
++	unsigned int postdiv2 = (cfg0 >> 28) & 0x7;
++	unsigned int refdiv = (cfg1 >> 12) & 0x3f;
++
++	return postdiv1 * postdiv2 * refdiv;
++}
++
++static unsigned long cpu_pll_recalc_rate(struct clk_hw *hw,
++					 unsigned long parent_rate)
++{
++	struct hi3798mv200_cpu_pll *pll = to_cpu_pll(hw);
++	unsigned int div = cpu_pll_div(pll);
++	u32 fbdiv;
++
++	if (!div)
++		return 0;
++
++	/*
++	 * The tune register wins over the divider in PLL_CFG1, which is left
++	 * holding whatever value the bootloader started from.
++	 */
++	fbdiv = readl(pll->base + HI3798MV200_TUNE_STAT) & HI3798MV200_FBDIV_MASK;
++	if (!fbdiv)
++		fbdiv = readl(pll->base + HI3798MV200_PLL_CFG1) & HI3798MV200_FBDIV_MASK;
++
++	return DIV_ROUND_CLOSEST_ULL((u64)parent_rate * fbdiv, div);
++}
++
++static unsigned long cpu_pll_pick(struct hi3798mv200_cpu_pll *pll,
++				  unsigned long rate, unsigned long parent_rate,
++				  u32 *fbdiv_out)
++{
++	unsigned int div = cpu_pll_div(pll);
++	u32 fbdiv;
++
++	if (!div || !parent_rate)
++		return 0;
++
++	rate = clamp(rate, HI3798MV200_CPU_RATE_MIN, HI3798MV200_CPU_RATE_MAX);
++
++	fbdiv = DIV_ROUND_CLOSEST_ULL((u64)rate * div, parent_rate);
++	fbdiv = clamp_t(u32, fbdiv, 1, HI3798MV200_FBDIV_MASK);
++
++	if (fbdiv_out)
++		*fbdiv_out = fbdiv;
++
++	return DIV_ROUND_CLOSEST_ULL((u64)parent_rate * fbdiv, div);
++}
++
++static int cpu_pll_determine_rate(struct clk_hw *hw,
++				  struct clk_rate_request *req)
++{
++	unsigned long rate;
++
++	rate = cpu_pll_pick(to_cpu_pll(hw), req->rate, req->best_parent_rate,
++			    NULL);
++	if (!rate)
++		return -EINVAL;
++
++	req->rate = rate;
++
++	return 0;
++}
++
++static int cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
++			    unsigned long parent_rate)
++{
++	struct hi3798mv200_cpu_pll *pll = to_cpu_pll(hw);
++	u32 fbdiv, ctrl, stat;
++	int ret;
++
++	if (!cpu_pll_pick(pll, rate, parent_rate, &fbdiv))
++		return -EINVAL;
++
++	writel(fbdiv, pll->base + HI3798MV200_TUNE_INT);
++	writel(0, pll->base + HI3798MV200_TUNE_FRAC);
++	writel(1, pll->base + HI3798MV200_TUNE_STEP_INT);
++	writel(0, pll->base + HI3798MV200_TUNE_STEP_FRAC);
++
++	ctrl = readl(pll->base + HI3798MV200_TUNE_CTRL);
++	ctrl |= HI3798MV200_TUNE_MODE;
++	writel(ctrl, pll->base + HI3798MV200_TUNE_CTRL);
++
++	/* The tune starts on the rising edge, so it has to be lowered first. */
++	writel(ctrl & ~HI3798MV200_TUNE_EN, pll->base + HI3798MV200_TUNE_CTRL);
++	writel(ctrl | HI3798MV200_TUNE_EN, pll->base + HI3798MV200_TUNE_CTRL);
++
++	/*
++	 * The step is one, so the PLL walks to the target instead of jumping,
++	 * and the busy bit drops before the walk has finished. Waiting for the
++	 * live divider to reach the target is what actually says it arrived;
++	 * stopping at the busy bit leaves recalc_rate reporting a rate the
++	 * cores only passed through on the way.
++	 */
++	ret = readl_poll_timeout_atomic(pll->base + HI3798MV200_TUNE_STAT, stat,
++					!(stat & HI3798MV200_TUNE_BUSY) &&
++					(stat & HI3798MV200_FBDIV_MASK) == fbdiv,
++					10, 100000);
++	if (ret)
++		pr_warn("hi3798mv200: CPU PLL did not reach fbdiv %u for %lu Hz\n",
++			fbdiv, rate);
++
++	return ret;
++}
++
++static const struct clk_ops hi3798mv200_cpu_pll_ops = {
++	.recalc_rate = cpu_pll_recalc_rate,
++	.determine_rate = cpu_pll_determine_rate,
++	.set_rate = cpu_pll_set_rate,
++};
++
++static int hi3798mv200_register_cpu_pll(struct device *dev,
++					struct hisi_clock_data *data)
++{
++	struct hi3798mv200_cpu_pll *pll;
++	struct clk_init_data init = { };
++	const char *parent = "clk_osc";
++	int ret;
++
++	pll = devm_kzalloc(dev, sizeof(*pll), GFP_KERNEL);
++	if (!pll)
++		return -ENOMEM;
++
++	init.name = "apll";
++	init.ops = &hi3798mv200_cpu_pll_ops;
++	init.flags = CLK_IS_CRITICAL;
++	init.parent_names = &parent;
++	init.num_parents = 1;
++
++	pll->base = data->base;
++	pll->hw.init = &init;
++
++	ret = devm_clk_hw_register(dev, &pll->hw);
++	if (ret)
++		return ret;
++
++	data->clk_data.clks[HI3798MV200_APLL_CLK] = pll->hw.clk;
++
++	return 0;
++}
++
+ static struct hisi_clock_data *hi3798mv200_clk_register(
+ 				struct platform_device *pdev)
+ {
+@@ -1027,6 +1215,10 @@ static struct hisi_clock_data *hi3798mv200_clk_register(
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
++	ret = hi3798mv200_register_cpu_pll(&pdev->dev, clk_data);
++	if (ret)
++		return ERR_PTR(ret);
++
+ 	ret = hisi_clk_register_fixed_rate(hi3798mv200_fixed_rate_clks,
+ 				     ARRAY_SIZE(hi3798mv200_fixed_rate_clks),
+ 				     clk_data);

@@ -1,0 +1,105 @@
+Subject: [PATCH] drm/histb-hdmi: read the EDID reliably
+
+The first EDID read can fail, and the read fails when the display is off. The
+read now works in both cases.
+---
+diff --git a/drivers/gpu/drm/histb/histb-hdmi.c b/drivers/gpu/drm/histb/histb-hdmi.c
+--- a/drivers/gpu/drm/histb/histb-hdmi.c
++++ b/drivers/gpu/drm/histb/histb-hdmi.c
+@@ -731,12 +731,6 @@
+ 		goto err_pix;
+ 	}
+ 
+-	ret = reset_control_deassert(hdmi->resets);
+-	if (ret) {
+-		drm_err(drm, "failed to release the transmitter resets: %d\n", ret);
+-		goto err_tmds;
+-	}
+-
+ 	/* The controller's own block resets are released here, not in the clock
+ 	 * generator: everything but HDCP comes out of reset at once.
+ 	 */
+@@ -746,7 +740,7 @@
+ 	if (ret) {
+ 		drm_err(drm, "HDMI PHY did not lock for %u kHz: %d\n",
+ 			mode->clock, ret);
+-		goto err_resets;
++		goto err_tmds;
+ 	}
+ 
+ 	connector = drm_atomic_get_new_connector_for_encoder(commit,
+@@ -815,8 +809,6 @@
+ 
+ 	return;
+ 
+-err_resets:
+-	reset_control_assert(hdmi->resets);
+ err_tmds:
+ 	clk_disable_unprepare(hdmi->clk_tmds);
+ err_pix:
+@@ -839,11 +831,10 @@
+ 
+ 	histb_hdmi_write(hdmi, TX_PWD_RST_CTRL,
+ 			 histb_hdmi_read(hdmi, TX_PWD_RST_CTRL) |
+-			 (TX_PWD_SRST | TX_SYS_SRST | TX_VID_SRST | TX_HDMI_SRST |
++			 (TX_VID_SRST | TX_HDMI_SRST |
+ 			  TX_HDCP1X_SRST | TX_PHY_SRST | TX_AUD_SRST | TX_ACR_SRST |
+ 			  TX_AFIFO_SRST));
+ 
+-	reset_control_assert(hdmi->resets);
+ 	clk_disable_unprepare(hdmi->clk_tmds);
+ 	clk_disable_unprepare(hdmi->clk_pix);
+ }
+@@ -933,6 +924,11 @@
+ 					       !(val & PWD_FIFO_EMPTY), 1000,
+ 					       DDC_TIMEOUT_DATA_MS * USEC_PER_MSEC))
+ 			return -ETIMEDOUT;
++		/* The empty flag can lag behind the fill count. */
++		if (readl_relaxed_poll_timeout(hdmi->regs + PWD_DATA_CNT, val,
++					       val & PWD_FIFO_DATA_CNT, 100,
++					       DDC_TIMEOUT_DATA_MS * USEC_PER_MSEC))
++			return -ETIMEDOUT;
+ 
+ 		buf[i] = FIELD_GET(PWD_FIFO_DATA_OUT,
+ 				   readl(hdmi->regs + PWD_FIFO_RDATA));
+@@ -960,6 +956,8 @@
+ 	val = readl(hdmi->regs + PWD_DATA_CNT);
+ 	writel((val & ~PWD_DATA_OUT_CNT) | FIELD_PREP(PWD_DATA_OUT_CNT, len),
+ 	       hdmi->regs + PWD_DATA_CNT);
++	/* The FIFO clear needs time before the next command. */
++	usleep_range(1000, 1500);
+ 	writel(cmd, hdmi->regs + PWD_MST_CMD);
+ 
+ 	if (read)
+@@ -1620,6 +1618,7 @@
+ {
+ 	struct platform_device *pdev = to_platform_device(hdmi->dev);
+ 	struct device *dev = &pdev->dev;
++	int ret;
+ 
+ 	hdmi->regs = devm_platform_ioremap_resource_byname(pdev, "tx");
+ 	if (IS_ERR(hdmi->regs))
+@@ -1648,7 +1647,8 @@
+ 	if (IS_ERR(hdmi->clk_pix))
+ 		return dev_err_probe(dev, PTR_ERR(hdmi->clk_pix), "no pixel clock\n");
+ 
+-	hdmi->clk_tmds = devm_clk_get(dev, "tmds");
++	/* DDC needs the block when the display is off. */
++	hdmi->clk_tmds = devm_clk_get_enabled(dev, "tmds");
+ 	if (IS_ERR(hdmi->clk_tmds))
+ 		return dev_err_probe(dev, PTR_ERR(hdmi->clk_tmds), "no TMDS clock\n");
+ 
+@@ -1656,6 +1656,13 @@
+ 	if (IS_ERR(hdmi->resets))
+ 		return dev_err_probe(dev, PTR_ERR(hdmi->resets), "no resets\n");
+ 
++	ret = reset_control_deassert(hdmi->resets);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to release the resets\n");
++	histb_hdmi_write(hdmi, TX_PWD_RST_CTRL,
++			 histb_hdmi_read(hdmi, TX_PWD_RST_CTRL) &
++			 ~(TX_PWD_SRST | TX_SYS_SRST));
++
+ 	return 0;
+ }
+ 

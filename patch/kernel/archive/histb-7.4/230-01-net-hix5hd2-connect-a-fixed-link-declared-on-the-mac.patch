@@ -1,0 +1,74 @@
+From ca62e9eea4b430adc7622c639a624f72099c1d52 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: Wed, 21 Oct 2026 23:02:36 +0800
+Subject: [PATCH 1/5] net: hix5hd2: connect a fixed link declared on the mac
+ node
+
+A port wired directly to another MAC has no PHY on its MDIO bus, so the
+link has to come from the device tree; the driver still failed probe
+when the node carried no phy-handle.
+
+Register the fixed link of the mac node at probe and use the node itself
+as the phy device's of_node, which is what of_phy_connect() matches a
+fixed phy_device against. Ports with a PHY on the bus keep using
+phy-handle.
+
+Unregister the fixed phy_device again on the remove path and the probe
+error unwind so that repeated unbind/bind cycles cannot drain the eight
+slots of the shared fixed MDIO bus.
+
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+---
+ drivers/net/ethernet/hisilicon/hix5hd2_gmac.c | 27 +++++++++++++++----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+--- a/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
++++ b/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
+@@ -1199,11 +1199,24 @@ static int hix5hd2_dev_probe(struct plat
+ 		goto err_mdiobus;
+ 	}
+ 
+-	priv->phy_node = of_parse_phandle(node, "phy-handle", 0);
+-	if (!priv->phy_node) {
+-		netdev_err(ndev, "not find phy-handle\n");
+-		ret = -EINVAL;
+-		goto err_mdiobus;
++	/*
++	 * A port wired straight to another MAC has no PHY on its MDIO bus, so
++	 * the link is declared in the node instead; the fixed phy_device then
++	 * registers against this node and of_phy_connect() finds it by of_node,
++	 * which is why phy_node becomes the ethernet node here.
++	 */
++	if (of_phy_is_fixed_link(node)) {
++		ret = of_phy_register_fixed_link(node);
++		if (ret < 0)
++			goto err_mdiobus;
++		priv->phy_node = of_node_get(node);
++	} else {
++		priv->phy_node = of_parse_phandle(node, "phy-handle", 0);
++		if (!priv->phy_node) {
++			netdev_err(ndev, "not find phy-handle\n");
++			ret = -EINVAL;
++			goto err_mdiobus;
++		}
+ 	}
+ 
+ 	ndev->irq = platform_get_irq(pdev, 0);
+@@ -1268,6 +1281,8 @@ out_destroy_queue:
+ 	netif_napi_del(&priv->napi);
+ 	hix5hd2_destroy_hw_desc_queue(priv);
+ out_phy_node:
++	if (of_phy_is_fixed_link(node))
++		of_phy_deregister_fixed_link(node);
+ 	of_node_put(priv->phy_node);
+ err_mdiobus:
+ 	mdiobus_unregister(bus);
+@@ -1296,6 +1311,8 @@ static void hix5hd2_dev_remove(struct pl
+ 	if (HAS_CAP_TSO(priv->hw_cap))
+ 		hix5hd2_destroy_sg_desc_queue(priv);
+ 	hix5hd2_destroy_hw_desc_queue(priv);
++	if (of_phy_is_fixed_link(pdev->dev.of_node))
++		of_phy_deregister_fixed_link(pdev->dev.of_node);
+ 	of_node_put(priv->phy_node);
+ 	free_netdev(ndev);
+ }

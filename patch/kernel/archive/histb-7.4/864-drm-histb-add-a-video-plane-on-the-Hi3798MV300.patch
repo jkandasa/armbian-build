@@ -1,0 +1,746 @@
+Subject: [PATCH] drm/histb: add a video plane on the Hi3798MV300
+
+The display shows only RGB. Video players need NV12 and a scaler. The new
+overlay plane shows NV12 and NV21 above the console and scales the picture.
+---
+diff --git a/drivers/gpu/drm/histb/histb-vdp4.c b/drivers/gpu/drm/histb/histb-vdp4.c
+--- a/drivers/gpu/drm/histb/histb-vdp4.c
++++ b/drivers/gpu/drm/histb/histb-vdp4.c
+@@ -31,7 +31,9 @@
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/io.h>
++#include <linux/math64.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+@@ -151,6 +153,106 @@
+ /* regup + iop + fpga_lmt_width bit 3: the idle channel word. */
+ #define MV310_DHD0_CTRL_DEFAULT		0x00008011
+ 
++/* Video fetch unit of layer V0. */
++#define MV310_VID_READ_CTRL		0x8200
++#define   MV310_VID_CHM_RMODE		GENMASK(2, 0)
++#define   MV310_VID_LM_RMODE		GENMASK(6, 4)
++#define   MV310_VID_RMODE_PROGRESSIVE	1
++#define   MV310_VID_CK_GT_EN		BIT(20)
++#define MV310_VID_MAC_CTRL		0x8204
++#define   MV310_VID_REQ_CTRL		GENMASK(1, 0)
++#define   MV310_VID_PRE_RD_EN		BIT(31)
++#define MV310_VID_OUT_CTRL		0x8210
++#define   MV310_VID_UV_ORDER		BIT(4)
++#define MV310_VID_SMMU_BYPASS		0x8220
++#define MV310_VID_SRC_INFO		0x8240
++#define   MV310_VID_TYPE_420		2
++#define MV310_VID_SRC_RESO		0x8244
++#define MV310_VID_SRC_CROP		0x8248
++#define MV310_VID_IN_RESO		0x824c
++#define MV310_VID_LADDR_H		0x8250
++#define MV310_VID_LADDR			0x8254
++#define MV310_VID_CADDR_H		0x8258
++#define MV310_VID_CADDR			0x825c
++#define MV310_VID_STRIDE		0x8290
++
++/* Video layer V0. */
++#define MV310_V0_CTRL			0x2000
++#define MV310_V0_REGUP			0x2004
++#define MV310_V0_DFPOS			0x2080
++#define MV310_V0_DLPOS			0x2084
++#define MV310_V0_VFPOS			0x2088
++#define MV310_V0_VLPOS			0x208c
++#define MV310_V0_BKG			0x2090
++#define MV310_V0_ALPHA			0x2094
++#define MV310_V0_HPZME			0x2100
++
++/* Scaler of V0. */
++#define MV310_V0_HSP			0x22c0
++#define   MV310_HSP_RATIO		GENMASK(23, 0)
++#define   MV310_HSP_VERT_FIRST		BIT(24)
++#define   MV310_HSP_FIR_EN		GENMASK(26, 25)
++#define   MV310_HSP_EN			GENMASK(31, 30)
++#define   MV310_HSP_ONE			BIT(20)
++#define MV310_V0_HLOFFSET		0x22c4
++#define MV310_V0_HCOFFSET		0x22c8
++#define MV310_V0_VSP			0x22d8
++#define   MV310_VSP_CK_GT_EN		BIT(0)
++#define   MV310_VSP_IN_FMT		GENMASK(20, 19)
++#define   MV310_VSP_FMT_420		1
++#define   MV310_VSP_CHM_FIR_EN		BIT(23)
++#define   MV310_VSP_LUM_FIR_EN		BIT(24)
++#define   MV310_VSP_EN			GENMASK(31, 30)
++#define MV310_V0_VSR			0x22dc
++#define   MV310_VSR_ONE			BIT(12)
++#define MV310_V0_VOFFSET		0x22e0
++#define   MV310_VOFFSET_CHM		GENMASK(15, 0)
++#define   MV310_VOFFSET_LUM		GENMASK(31, 16)
++#define MV310_V0_VBOFFSET		0x22e4
++#define MV310_V0_ZME_ORESO		0x22e8
++#define   MV310_ZME_OW			GENMASK(11, 0)
++#define   MV310_ZME_OH			GENMASK(27, 16)
++#define MV310_V0_ZME2_HSP		0x24c0
++#define MV310_V0_ZME2_VSP		0x24d8
++
++/* 4:2:2 to 4:4:4 filter of V0. */
++#define MV310_V0_HFIR_CTRL		0x2600
++#define   MV310_HFIR_6TAP		FIELD_PREP(GENMASK(2, 1), 3)
++#define   MV310_HFIR_CK_GT_EN		BIT(4)
++#define MV310_V0_HFIR_COEF(n)		(0x2604 + 4 * (n))
++
++/* Filter table loaders of the scaler, and their triggers in PARA_UPD. */
++#define MV310_COEF_HL_ADDR		0x0e04
++#define MV310_COEF_VL_ADDR		0x0e0c
++#define MV310_COEF_HC_ADDR		0x0e14
++#define MV310_COEF_VC_ADDR		0x0e1c
++#define   PARA_UPD_V0_COEF		GENMASK(3, 0)
++
++/* YCbCr to RGB converter of the video layers. */
++#define MV310_Y2R_CTRL			0xb000
++#define   MV310_Y2R_EN			BIT(0)
++#define   MV310_Y2R_CK_GT_EN		BIT(1)
++#define   MV310_Y2R_V0_EN		BIT(4)
++#define MV310_Y2R_COEF(n)		(0xb004 + 4 * (n))
++#define MV310_Y2R_SCALE2P		0xb04c
++#define MV310_Y2R_IN_DC(n)		(0xb050 + 4 * (n))
++#define MV310_Y2R_OUT_DC(n)		(0xb05c + 4 * (n))
++#define MV310_Y2R_CLIP_MIN		0xb080
++#define MV310_Y2R_CLIP_MAX		0xb084
++
++/* Post-scale stage VP0. */
++#define MV310_VP0_IRESO			0x4010
++#define MV310_VP0_DFPOS			0x4080
++#define MV310_VP0_DLPOS			0x4084
++#define MV310_VP0_VFPOS			0x4088
++#define MV310_VP0_VLPOS			0x408c
++
++/* One filter table set holds a 256-byte table per direction and component. */
++#define ZME_CLASSES			5
++#define ZME_PHASES			17
++#define ZME_TABLE_SIZE			0x100
++#define ZME_SET_SIZE			0x400
++
+ struct histb_vdp4 {
+ 	struct histb_vdp	base;
+ 	struct device		*dev;
+@@ -164,6 +266,10 @@
+ 
+ 	int			irq;
+ 
++	/* Scaler filter tables, read by the block itself. */
++	void			*zme_coef;
++	dma_addr_t		zme_coef_dma;
++
+ 	struct histb_vdp4_display	*disp;	/* NULL unless the pipeline is bound */
+ };
+ 
+@@ -178,6 +284,7 @@
+ struct histb_vdp4_display {
+ 	struct histb_vdp_display	base;
+ 	struct histb_vdp4		*vdp;
++	struct drm_plane		video;
+ };
+ 
+ static inline struct histb_vdp4_display *
+@@ -432,6 +539,544 @@
+ };
+ 
+ /* ------------------------------------------------------------------ */
++/* Plane (V0 video layer)                                              */
++/* ------------------------------------------------------------------ */
++
++static const u32 histb_vdp4_video_formats[] = {
++	DRM_FORMAT_NV12,
++	DRM_FORMAT_NV21,
++};
++
++/*
++ * Windowed-sinc filters in 1/64 units. The phases go from 0 to 16/32 of a
++ * pixel, the hardware mirrors the rest. The classes are the pass bands 1, 3/4,
++ * 1/2, 1/3 and 1/4.
++ *
++ * The vertical luma filter ignores tap 0 and is centred on tap 3 at phase
++ * 16/32: it samples half a line above the position the hardware counts.
++ */
++static const s8 histb_vdp4_fir8[ZME_CLASSES][ZME_PHASES][8] = {
++	{
++		{ 0, 0, 0, 63, 1, 0, 0, 0 }, { 0, 1, -2, 63, 3, -1, 0, 0 },
++		{ 0, 1, -3, 63, 4, -1, 0, 0 }, { 0, 1, -5, 63, 6, -2, 1, 0 },
++		{ 0, 2, -6, 62, 8, -3, 1, 0 }, { 0, 2, -7, 61, 10, -3, 1, 0 },
++		{ 0, 2, -8, 60, 13, -4, 1, 0 }, { -1, 3, -9, 59, 15, -4, 1, 0 },
++		{ -1, 3, -9, 57, 18, -5, 1, 0 }, { 0, 3, -10, 55, 20, -6, 2, 0 },
++		{ 0, 3, -10, 53, 23, -7, 2, 0 }, { -1, 3, -10, 51, 26, -7, 2, 0 },
++		{ -1, 3, -10, 49, 29, -8, 2, 0 }, { -1, 3, -10, 47, 31, -8, 2, 0 },
++		{ -1, 3, -10, 44, 34, -9, 3, 0 }, { -1, 3, -10, 42, 37, -10, 3, 0 },
++		{ 0, 3, -10, 39, 39, -10, 3, 0 },
++	},
++	{
++		{ 1, -6, 13, 48, 13, -6, 1, 0 }, { 1, -5, 11, 48, 14, -6, 1, 0 },
++		{ 1, -5, 10, 48, 15, -6, 1, 0 }, { 1, -5, 8, 48, 17, -6, 1, 0 },
++		{ 1, -5, 7, 47, 19, -6, 1, 0 }, { 1, -5, 6, 47, 20, -6, 1, 0 },
++		{ 1, -4, 5, 46, 21, -6, 1, 0 }, { 1, -4, 4, 46, 23, -6, 0, 0 },
++		{ 1, -3, 2, 45, 25, -6, 0, 0 }, { 1, -3, 2, 44, 26, -6, 0, 0 },
++		{ 1, -3, 1, 43, 28, -6, 0, 0 }, { 1, -2, 0, 42, 29, -6, 0, 0 },
++		{ 1, -2, -1, 41, 31, -6, 0, 0 }, { 1, -2, -2, 40, 32, -5, 0, 0 },
++		{ 1, -2, -2, 39, 34, -5, -1, 0 }, { 0, -1, -3, 38, 35, -4, -1, 0 },
++		{ 0, -1, -4, 37, 37, -4, -1, 0 },
++	},
++	{
++		{ -1, 0, 17, 32, 17, 0, -1, 0 }, { -1, 0, 17, 32, 18, 0, -2, 0 },
++		{ -1, -1, 16, 32, 19, 1, -2, 0 }, { -1, -1, 15, 32, 20, 1, -2, 0 },
++		{ -1, -1, 15, 31, 20, 1, -1, 0 }, { -1, -1, 14, 31, 21, 2, -2, 0 },
++		{ -1, -1, 13, 31, 22, 2, -2, 0 }, { -1, -1, 13, 31, 22, 2, -2, 0 },
++		{ -1, -2, 12, 31, 23, 3, -2, 0 }, { -1, -1, 11, 30, 24, 3, -2, 0 },
++		{ -1, -2, 11, 30, 24, 4, -2, 0 }, { -1, -2, 10, 30, 25, 4, -2, 0 },
++		{ 0, -2, 9, 29, 25, 5, -2, 0 }, { -1, -2, 9, 29, 26, 5, -2, 0 },
++		{ 0, -2, 8, 28, 26, 6, -2, 0 }, { 0, -2, 7, 28, 27, 6, -2, 0 },
++		{ 0, -2, 7, 27, 27, 7, -2, 0 },
++	},
++	{
++		{ 0, 5, 16, 22, 16, 5, 0, 0 }, { 0, 5, 16, 22, 16, 5, 0, 0 },
++		{ 0, 4, 15, 22, 17, 6, 0, 0 }, { 0, 4, 15, 22, 17, 6, 0, 0 },
++		{ 0, 4, 15, 22, 17, 6, 0, 0 }, { 0, 4, 14, 22, 17, 7, 0, 0 },
++		{ 0, 3, 14, 22, 18, 7, 0, 0 }, { 0, 3, 13, 22, 18, 7, 1, 0 },
++		{ 0, 3, 13, 22, 18, 7, 1, 0 }, { 0, 3, 13, 21, 18, 8, 1, 0 },
++		{ 0, 3, 12, 21, 19, 8, 1, 0 }, { 0, 2, 12, 21, 19, 9, 1, 0 },
++		{ 0, 2, 12, 21, 19, 9, 1, 0 }, { 0, 2, 11, 21, 20, 9, 1, 0 },
++		{ 0, 2, 11, 21, 20, 9, 1, 0 }, { 0, 2, 11, 20, 20, 10, 1, 0 },
++		{ 0, 2, 10, 20, 20, 10, 2, 0 },
++	},
++	{
++		{ 1, 6, 15, 19, 15, 7, 1, 0 }, { 1, 6, 15, 19, 15, 7, 1, 0 },
++		{ 1, 6, 15, 19, 15, 7, 1, 0 }, { 1, 6, 14, 19, 16, 7, 1, 0 },
++		{ 1, 6, 14, 19, 16, 7, 1, 0 }, { 1, 5, 13, 19, 16, 8, 2, 0 },
++		{ 1, 5, 13, 19, 16, 8, 2, 0 }, { 1, 5, 13, 19, 16, 8, 2, 0 },
++		{ 0, 5, 13, 19, 16, 9, 2, 0 }, { 0, 4, 13, 19, 17, 9, 2, 0 },
++		{ 1, 4, 12, 19, 17, 9, 2, 0 }, { 0, 4, 12, 19, 17, 9, 3, 0 },
++		{ 0, 4, 12, 18, 17, 10, 3, 0 }, { 0, 4, 12, 18, 17, 10, 3, 0 },
++		{ 0, 4, 11, 18, 18, 10, 3, 0 }, { 0, 3, 11, 18, 18, 11, 3, 0 },
++		{ 0, 3, 11, 18, 18, 11, 3, 0 },
++	},
++};
++
++static const s8 histb_vdp4_fir6[ZME_CLASSES][ZME_PHASES][6] = {
++	{
++		{ 0, -6, 38, 38, -6, 0 }, { 0, -5, 35, 40, -6, 0 },
++		{ 0, -5, 32, 43, -6, 0 }, { 0, -4, 29, 46, -7, 0 },
++		{ 0, -4, 27, 48, -7, 0 }, { 0, -4, 24, 51, -7, 0 },
++		{ 0, -3, 21, 53, -7, 0 }, { 0, -3, 18, 55, -7, 1 },
++		{ 0, -2, 16, 57, -7, 0 }, { 0, -2, 13, 58, -6, 1 },
++		{ 0, -2, 11, 60, -6, 1 }, { 0, -1, 9, 61, -5, 0 },
++		{ 0, -1, 7, 62, -4, 0 }, { 0, -1, 5, 63, -3, 0 },
++		{ 0, 0, 3, 63, -2, 0 }, { 0, 0, 1, 63, 0, 0 },
++		{ 0, 0, 0, 63, 1, 0 },
++	},
++	{
++		{ 0, -2, 34, 34, -2, 0 }, { 0, -3, 33, 36, -2, 0 },
++		{ 0, -3, 31, 37, -1, 0 }, { 0, -3, 30, 38, -1, 0 },
++		{ 0, -3, 28, 40, -1, 0 }, { 0, -3, 26, 41, 0, 0 },
++		{ 0, -3, 25, 42, 0, 0 }, { 0, -3, 23, 43, 1, 0 },
++		{ 0, -3, 22, 44, 2, -1 }, { 0, -3, 20, 45, 3, -1 },
++		{ 0, -3, 19, 45, 4, -1 }, { 0, -2, 17, 46, 4, -1 },
++		{ 0, -2, 16, 46, 5, -1 }, { 0, -2, 14, 47, 6, -1 },
++		{ 0, -2, 13, 47, 8, -2 }, { 0, -2, 11, 47, 9, -1 },
++		{ 0, -2, 10, 48, 10, -2 },
++	},
++	{
++		{ 0, 4, 28, 28, 4, 0 }, { 0, 4, 27, 28, 5, 0 },
++		{ 0, 4, 26, 29, 5, 0 }, { 0, 3, 26, 29, 6, 0 },
++		{ 0, 3, 25, 30, 6, 0 }, { 0, 2, 24, 31, 7, 0 },
++		{ 0, 2, 23, 31, 8, 0 }, { 0, 2, 22, 32, 8, 0 },
++		{ 0, 1, 22, 32, 9, 0 }, { 0, 1, 21, 32, 10, 0 },
++		{ 0, 1, 20, 33, 10, 0 }, { 0, 1, 19, 33, 11, 0 },
++		{ 0, 1, 18, 33, 12, 0 }, { 0, 0, 18, 33, 13, 0 },
++		{ 0, 0, 17, 34, 13, 0 }, { 0, 0, 16, 34, 14, 0 },
++		{ 0, 0, 15, 34, 15, 0 },
++	},
++	{
++		{ 0, 8, 24, 24, 8, 0 }, { 0, 7, 24, 25, 8, 0 },
++		{ 0, 7, 23, 25, 9, 0 }, { 0, 6, 23, 26, 9, 0 },
++		{ 0, 6, 22, 26, 10, 0 }, { 0, 6, 22, 26, 10, 0 },
++		{ 0, 5, 22, 26, 11, 0 }, { 0, 5, 21, 26, 11, 1 },
++		{ 0, 4, 20, 27, 12, 1 }, { 0, 4, 20, 27, 12, 1 },
++		{ 0, 4, 19, 27, 13, 1 }, { 0, 3, 19, 27, 14, 1 },
++		{ 0, 3, 19, 27, 14, 1 }, { 0, 3, 18, 27, 15, 1 },
++		{ 0, 2, 17, 28, 15, 2 }, { 0, 2, 17, 27, 16, 2 },
++		{ 0, 2, 16, 28, 16, 2 },
++	},
++	{
++		{ 0, 9, 23, 23, 9, 0 }, { 0, 8, 23, 24, 9, 0 },
++		{ 0, 8, 22, 24, 10, 0 }, { 0, 7, 22, 24, 10, 1 },
++		{ 0, 7, 22, 24, 10, 1 }, { 0, 7, 21, 24, 11, 1 },
++		{ 0, 6, 21, 25, 11, 1 }, { 0, 6, 20, 25, 12, 1 },
++		{ 0, 5, 20, 25, 13, 1 }, { 0, 5, 20, 25, 13, 1 },
++		{ 0, 5, 19, 25, 13, 2 }, { 0, 4, 19, 25, 14, 2 },
++		{ 0, 4, 18, 26, 14, 2 }, { 0, 4, 18, 25, 15, 2 },
++		{ 0, 3, 17, 26, 16, 2 }, { 0, 3, 17, 26, 16, 2 },
++		{ 0, 3, 16, 26, 16, 3 },
++	},
++};
++
++static const s8 histb_vdp4_fir4[ZME_CLASSES][ZME_PHASES][4] = {
++	{
++		{ 0, 63, 1, 0 }, { -1, 63, 2, 0 }, { -2, 63, 3, 0 },
++		{ -3, 63, 4, 0 }, { -4, 62, 6, 0 }, { -4, 60, 8, 0 },
++		{ -4, 59, 10, -1 }, { -4, 57, 12, -1 }, { -5, 56, 14, -1 },
++		{ -5, 53, 17, -1 }, { -5, 51, 19, -1 }, { -5, 49, 22, -2 },
++		{ -4, 46, 24, -2 }, { -4, 43, 27, -2 }, { -4, 41, 30, -3 },
++		{ -4, 38, 33, -3 }, { -3, 35, 35, -3 },
++	},
++	{
++		{ 8, 48, 8, 0 }, { 7, 47, 10, 0 }, { 6, 47, 11, 0 },
++		{ 5, 47, 12, 0 }, { 4, 47, 14, -1 }, { 4, 46, 15, -1 },
++		{ 3, 45, 17, -1 }, { 2, 45, 18, -1 }, { 1, 44, 20, -1 },
++		{ 1, 43, 21, -1 }, { 0, 42, 23, -1 }, { 0, 40, 25, -1 },
++		{ -1, 39, 27, -1 }, { -1, 38, 28, -1 }, { -1, 36, 30, -1 },
++		{ -1, 35, 32, -2 }, { -1, 33, 33, -1 },
++	},
++	{
++		{ 14, 36, 14, 0 }, { 13, 36, 15, 0 }, { 12, 36, 16, 0 },
++		{ 11, 36, 17, 0 }, { 10, 36, 18, 0 }, { 9, 36, 19, 0 },
++		{ 9, 35, 20, 0 }, { 8, 35, 21, 0 }, { 7, 35, 21, 1 },
++		{ 6, 34, 23, 1 }, { 6, 34, 23, 1 }, { 5, 33, 25, 1 },
++		{ 5, 32, 26, 1 }, { 4, 32, 26, 2 }, { 4, 31, 27, 2 },
++		{ 3, 30, 28, 3 }, { 3, 29, 29, 3 },
++	},
++	{
++		{ 16, 32, 16, 0 }, { 15, 32, 16, 1 }, { 14, 32, 17, 1 },
++		{ 13, 32, 18, 1 }, { 12, 32, 19, 1 }, { 12, 32, 19, 1 },
++		{ 11, 31, 20, 2 }, { 10, 31, 21, 2 }, { 10, 31, 21, 2 },
++		{ 9, 30, 23, 2 }, { 8, 30, 23, 3 }, { 8, 29, 24, 3 },
++		{ 7, 29, 25, 3 }, { 7, 28, 25, 4 }, { 6, 28, 26, 4 },
++		{ 6, 27, 26, 5 }, { 5, 27, 27, 5 },
++	},
++	{
++		{ 16, 31, 16, 1 }, { 15, 31, 17, 1 }, { 15, 31, 17, 1 },
++		{ 14, 31, 18, 1 }, { 13, 30, 19, 2 }, { 13, 30, 19, 2 },
++		{ 12, 30, 20, 2 }, { 11, 30, 21, 2 }, { 11, 29, 21, 3 },
++		{ 10, 29, 22, 3 }, { 9, 29, 23, 3 }, { 9, 28, 23, 4 },
++		{ 8, 28, 24, 4 }, { 8, 27, 24, 5 }, { 7, 27, 25, 5 },
++		{ 6, 27, 26, 5 }, { 6, 26, 26, 6 },
++	},
++};
++
++/* Pack 12 coefficients of 10 bits into each 128-bit word. */
++static void histb_vdp4_zme_pack(void *dst, const s8 *coef, unsigned int num)
++{
++	__le64 *word = dst;
++	unsigned int i, bit;
++	u64 val[2] = {};
++
++	for (i = 0; i < num; i++) {
++		u64 c = coef[i] & GENMASK(9, 0);
++
++		bit = i % 12 * 10;
++		if (bit < 64)
++			val[0] |= c << bit;
++		if (bit >= 64)
++			val[1] |= c << (bit - 64);
++		else if (bit > 54)
++			val[1] |= c >> (64 - bit);
++
++		if (i % 12 == 11 || i == num - 1) {
++			*word++ = cpu_to_le64(val[0]);
++			*word++ = cpu_to_le64(val[1]);
++			val[0] = 0;
++			val[1] = 0;
++		}
++	}
++}
++
++/* Table order in a set: horizontal luma, chroma, vertical luma, chroma. */
++static int histb_vdp4_zme_init(struct histb_vdp4 *vdp)
++{
++	unsigned int i;
++
++	vdp->zme_coef = dmam_alloc_coherent(vdp->dev, ZME_CLASSES * ZME_SET_SIZE,
++					    &vdp->zme_coef_dma, GFP_KERNEL);
++	if (!vdp->zme_coef)
++		return -ENOMEM;
++
++	for (i = 0; i < ZME_CLASSES; i++) {
++		void *set = vdp->zme_coef + i * ZME_SET_SIZE;
++
++		histb_vdp4_zme_pack(set, histb_vdp4_fir8[i][0], ZME_PHASES * 8);
++		histb_vdp4_zme_pack(set + ZME_TABLE_SIZE,
++				    histb_vdp4_fir4[i][0], ZME_PHASES * 4);
++		histb_vdp4_zme_pack(set + 2 * ZME_TABLE_SIZE,
++				    histb_vdp4_fir6[i][0], ZME_PHASES * 6);
++		histb_vdp4_zme_pack(set + 3 * ZME_TABLE_SIZE,
++				    histb_vdp4_fir4[i][0], ZME_PHASES * 4);
++	}
++
++	return 0;
++}
++
++static u32 histb_vdp4_zme_table(struct histb_vdp4 *vdp, unsigned int table,
++				u32 in, u32 out)
++{
++	unsigned int class;
++
++	if (out >= in)
++		class = 0;
++	else if (out * 4 >= in * 3)
++		class = 1;
++	else if (out * 2 >= in)
++		class = 2;
++	else if (out * 3 >= in)
++		class = 3;
++	else
++		class = 4;
++
++	return lower_32_bits(vdp->zme_coef_dma) + class * ZME_SET_SIZE +
++	       table * ZME_TABLE_SIZE;
++}
++
++/*
++ * YCbCr to full range RGB in 1/1024 units: Y gain, Cr to R, Cb to G, Cr to G,
++ * Cb to B.
++ */
++static const s16 histb_vdp4_y2r[DRM_COLOR_ENCODING_MAX][DRM_COLOR_RANGE_MAX][5] = {
++	[DRM_COLOR_YCBCR_BT601] = {
++		[DRM_COLOR_YCBCR_LIMITED_RANGE] = { 1192, 1634, -401, -832, 2066 },
++		[DRM_COLOR_YCBCR_FULL_RANGE] = { 1024, 1436, -352, -731, 1815 },
++	},
++	[DRM_COLOR_YCBCR_BT709] = {
++		[DRM_COLOR_YCBCR_LIMITED_RANGE] = { 1192, 1836, -218, -546, 2163 },
++		[DRM_COLOR_YCBCR_FULL_RANGE] = { 1024, 1613, -192, -479, 1900 },
++	},
++	[DRM_COLOR_YCBCR_BT2020] = {
++		[DRM_COLOR_YCBCR_LIMITED_RANGE] = { 1192, 1719, -192, -666, 2193 },
++		[DRM_COLOR_YCBCR_FULL_RANGE] = { 1024, 1510, -169, -585, 1927 },
++	},
++};
++
++static void histb_vdp4_video_set_csc(struct histb_vdp4 *vdp,
++				     const struct drm_plane_state *state)
++{
++	const s16 *c = histb_vdp4_y2r[state->color_encoding][state->color_range];
++	const s16 coef[9] = {
++		c[0], 0, c[1],
++		c[0], c[2], c[3],
++		c[0], c[4], 0,
++	};
++	bool full = state->color_range == DRM_COLOR_YCBCR_FULL_RANGE;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(coef); i++)
++		vo_write(vdp, MV310_Y2R_COEF(i), coef[i] & GENMASK(14, 0));
++
++	/* 10 fraction bits; the field keeps the low three bits of this. */
++	vo_write(vdp, MV310_Y2R_SCALE2P, 10 & GENMASK(2, 0));
++	vo_write(vdp, MV310_Y2R_IN_DC(0), (full ? 0 : -64) & GENMASK(10, 0));
++	vo_write(vdp, MV310_Y2R_IN_DC(1), -512 & GENMASK(10, 0));
++	vo_write(vdp, MV310_Y2R_IN_DC(2), -512 & GENMASK(10, 0));
++	for (i = 0; i < 3; i++)
++		vo_write(vdp, MV310_Y2R_OUT_DC(i), 0);
++	vo_write(vdp, MV310_Y2R_CLIP_MIN, 0);
++	vo_write(vdp, MV310_Y2R_CLIP_MAX, 1023);
++	vo_write(vdp, MV310_Y2R_CTRL,
++		 MV310_Y2R_EN | MV310_Y2R_CK_GT_EN | MV310_Y2R_V0_EN);
++}
++
++/* The channel latches the mixer slots together with its own words. */
++static void histb_vdp4_set_mixer(struct histb_vdp4 *vdp, u32 slots)
++{
++	vo_write(vdp, CBM0_SLOT, slots);
++	vo_write(vdp, HD_CTRL, vo_read(vdp, HD_CTRL) | DHD_CTRL_REGUP);
++}
++
++static void histb_vdp4_video_disable(struct histb_vdp4 *vdp)
++{
++	histb_vdp4_set_mixer(vdp, FIELD_PREP(CBM_MIX_PRIO0, CBM_PRIO_GFX0));
++	vo_write(vdp, MV310_V0_CTRL, 0);
++	vo_write(vdp, VP0_CTRL, 0);
++	vo_write(vdp, MV310_V0_REGUP, 1);
++	vo_write(vdp, VP0_REGUP, 1);
++}
++
++static void histb_vdp4_video_set(struct histb_vdp4 *vdp,
++				 const struct drm_plane_state *state)
++{
++	struct drm_framebuffer *fb = state->fb;
++	static const s16 hfir[8] = { -7, 12, -17, 25, -38, 58, -105, 328 };
++	u32 src_x = state->src.x1 >> 16, src_y = state->src.y1 >> 16;
++	u32 src_w = drm_rect_width(&state->src) >> 16;
++	u32 src_h = drm_rect_height(&state->src) >> 16;
++	u32 dst_w = drm_rect_width(&state->dst);
++	u32 dst_h = drm_rect_height(&state->dst);
++	u32 first, last, hratio, vratio, hsp, vsp, size;
++	int hoffs = 0, voffs = 0;
++	unsigned int i;
++
++	hratio = div_u64((u64)src_w * MV310_HSP_ONE, dst_w);
++	vratio = src_h * MV310_VSR_ONE / dst_h;
++
++	/* Fetch: progressive linear 4:2:0, 8 bits, MMU bypassed. */
++	vo_write(vdp, MV310_VID_READ_CTRL, MV310_VID_CK_GT_EN |
++		 FIELD_PREP(MV310_VID_LM_RMODE, MV310_VID_RMODE_PROGRESSIVE) |
++		 FIELD_PREP(MV310_VID_CHM_RMODE, MV310_VID_RMODE_PROGRESSIVE));
++	vo_write(vdp, MV310_VID_MAC_CTRL,
++		 MV310_VID_PRE_RD_EN | FIELD_PREP(MV310_VID_REQ_CTRL, 1));
++	vo_write(vdp, MV310_VID_OUT_CTRL,
++		 fb->format->format == DRM_FORMAT_NV12 ? MV310_VID_UV_ORDER : 0);
++	vo_write(vdp, MV310_VID_SMMU_BYPASS, MV310_GFX_SMMU_BYPASS_ALL);
++	vo_write(vdp, MV310_VID_SRC_INFO, MV310_VID_TYPE_420);
++	vo_write(vdp, MV310_VID_SRC_RESO,
++		 FIELD_PREP(GFX0_RESO_W, fb->width - 1) |
++		 FIELD_PREP(GFX0_RESO_H, fb->height - 1));
++	vo_write(vdp, MV310_VID_SRC_CROP,
++		 FIELD_PREP(GFX0_RESO_W, src_x) | FIELD_PREP(GFX0_RESO_H, src_y));
++	vo_write(vdp, MV310_VID_IN_RESO,
++		 FIELD_PREP(GFX0_RESO_W, src_w - 1) |
++		 FIELD_PREP(GFX0_RESO_H, src_h - 1));
++	vo_write(vdp, MV310_VID_LADDR_H, 0);
++	vo_write(vdp, MV310_VID_LADDR,
++		 drm_fb_dma_get_gem_obj(fb, 0)->dma_addr + fb->offsets[0]);
++	vo_write(vdp, MV310_VID_CADDR_H, 0);
++	vo_write(vdp, MV310_VID_CADDR,
++		 drm_fb_dma_get_gem_obj(fb, 1)->dma_addr + fb->offsets[1]);
++	vo_write(vdp, MV310_VID_STRIDE,
++		 FIELD_PREP(GFX0_LSTRIDE, fb->pitches[0]) |
++		 FIELD_PREP(GFX0_CSTRIDE, fb->pitches[1]));
++
++	/* The vertical scaler also makes 4:2:2 from 4:2:0, so it always runs. */
++	vo_write(vdp, MV310_V0_HPZME, 0);
++	vo_write(vdp, MV310_V0_ZME2_HSP, 0);
++	vo_write(vdp, MV310_V0_ZME2_VSP, 0);
++	hsp = MV310_HSP_VERT_FIRST | FIELD_PREP(MV310_HSP_RATIO, hratio);
++	if (src_w != dst_w) {
++		hsp |= MV310_HSP_EN | MV310_HSP_FIR_EN;
++		hoffs = ((int)hratio - (int)MV310_HSP_ONE) / 2;
++	}
++	vo_write(vdp, MV310_V0_HSP, hsp);
++	vo_write(vdp, MV310_V0_HLOFFSET, hoffs & GENMASK(27, 0));
++	vo_write(vdp, MV310_V0_HCOFFSET, (hoffs / 2) & GENMASK(27, 0));
++
++	vsp = MV310_VSP_EN | MV310_VSP_CHM_FIR_EN | MV310_VSP_CK_GT_EN |
++	      FIELD_PREP(MV310_VSP_IN_FMT, MV310_VSP_FMT_420);
++	if (src_h != dst_h) {
++		vsp |= MV310_VSP_LUM_FIR_EN;
++		voffs = vratio / 2;
++	}
++	vo_write(vdp, MV310_V0_VSP, vsp);
++	vo_write(vdp, MV310_V0_VSR, vratio);
++	voffs = FIELD_PREP(MV310_VOFFSET_LUM, voffs) |
++		FIELD_PREP(MV310_VOFFSET_CHM,
++			   ((int)vratio / 4 - (int)MV310_VSR_ONE / 2) & 0xffff);
++	vo_write(vdp, MV310_V0_VOFFSET, voffs);
++	vo_write(vdp, MV310_V0_VBOFFSET, voffs);
++	vo_write(vdp, MV310_V0_ZME_ORESO,
++		 FIELD_PREP(MV310_ZME_OW, dst_w - 1) |
++		 FIELD_PREP(MV310_ZME_OH, dst_h - 1));
++	vo_write(vdp, MV310_COEF_HL_ADDR,
++		 histb_vdp4_zme_table(vdp, 0, src_w, dst_w));
++	vo_write(vdp, MV310_COEF_HC_ADDR,
++		 histb_vdp4_zme_table(vdp, 1, src_w, dst_w));
++	vo_write(vdp, MV310_COEF_VL_ADDR,
++		 histb_vdp4_zme_table(vdp, 2, src_h, dst_h));
++	vo_write(vdp, MV310_COEF_VC_ADDR,
++		 histb_vdp4_zme_table(vdp, 3, src_h / 2, dst_h));
++
++	for (i = 0; i < 4; i++)
++		vo_write(vdp, MV310_V0_HFIR_COEF(i),
++			 (hfir[2 * i] & GENMASK(9, 0)) |
++			 (hfir[2 * i + 1] & GENMASK(9, 0)) << 16);
++	vo_write(vdp, MV310_V0_HFIR_CTRL, MV310_HFIR_6TAP | MV310_HFIR_CK_GT_EN);
++
++	histb_vdp4_video_set_csc(vdp, state);
++
++	first = FIELD_PREP(L0_POS_X, state->dst.x1) |
++		FIELD_PREP(L0_POS_Y, state->dst.y1);
++	last = FIELD_PREP(L0_POS_X, state->dst.x2 - 1) |
++	       FIELD_PREP(L0_POS_Y, state->dst.y2 - 1);
++	size = FIELD_PREP(L0_POS_X, dst_w - 1) | FIELD_PREP(L0_POS_Y, dst_h - 1);
++	vo_write(vdp, MV310_V0_DFPOS, 0);
++	vo_write(vdp, MV310_V0_DLPOS, size);
++	vo_write(vdp, MV310_V0_VFPOS, 0);
++	vo_write(vdp, MV310_V0_VLPOS, size);
++	vo_write(vdp, MV310_V0_BKG, 0);
++	vo_write(vdp, MV310_V0_ALPHA, 0);
++	vo_write(vdp, MV310_V0_CTRL,
++		 FIELD_PREP(L0_GALPHA, state->alpha >> 8) |
++		 L0_UPD_MODE | L0_NO_SEC | L0_EN);
++
++	/* VP0 is the window on the screen. V0 fills it. */
++	vo_write(vdp, MV310_VP0_IRESO, size);
++	vo_write(vdp, MV310_VP0_DFPOS, first);
++	vo_write(vdp, MV310_VP0_DLPOS, last);
++	vo_write(vdp, MV310_VP0_VFPOS, first);
++	vo_write(vdp, MV310_VP0_VLPOS, last);
++	vo_write(vdp, VP0_CTRL, VP0_LIVE_CTRL);
++	vo_write(vdp, MIXV0_BKG, 0);
++	vo_write(vdp, MIXV0_SLOT, 1);
++	histb_vdp4_set_mixer(vdp, FIELD_PREP(CBM_MIX_PRIO0, CBM_PRIO_GFX0) |
++			     FIELD_PREP(CBM_MIX_PRIO1, CBM_PRIO_VP0));
++
++	vo_write(vdp, PARA_UPD, vo_read(vdp, PARA_UPD) | PARA_UPD_V0_COEF);
++	vo_write(vdp, MV310_V0_REGUP, 1);
++	vo_write(vdp, VP0_REGUP, 1);
++}
++
++static struct histb_vdp4 *video_to_vdp(struct drm_plane *plane)
++{
++	return container_of(plane, struct histb_vdp4_display, video)->vdp;
++}
++
++static void histb_vdp4_video_atomic_update(struct drm_plane *plane,
++					   struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state =
++		drm_atomic_get_new_plane_state(state, plane);
++
++	if (new_state->visible)
++		histb_vdp4_video_set(video_to_vdp(plane), new_state);
++	else
++		histb_vdp4_video_disable(video_to_vdp(plane));
++}
++
++static void histb_vdp4_video_atomic_disable(struct drm_plane *plane,
++					    struct drm_atomic_commit *state)
++{
++	histb_vdp4_video_disable(video_to_vdp(plane));
++}
++
++static int histb_vdp4_video_atomic_check(struct drm_plane *plane,
++					 struct drm_atomic_commit *state)
++{
++	struct drm_plane_state *new_state =
++		drm_atomic_get_new_plane_state(state, plane);
++	struct drm_framebuffer *fb = new_state->fb;
++	struct drm_crtc_state *crtc_state;
++	int ret, i;
++
++	if (!fb || !new_state->crtc)
++		return 0;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
++	if (WARN_ON(!crtc_state))
++		return -EINVAL;
++
++	/* The scaler enlarges up to 16 times and reduces up to 4 times. */
++	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
++						  DRM_PLANE_NO_SCALING / 16,
++						  DRM_PLANE_NO_SCALING * 4,
++						  true, true);
++	if (ret || !new_state->visible)
++		return ret;
++
++	for (i = 0; i < 2; i++)
++		if (fb->pitches[i] % 16 || fb->offsets[i] % 16)
++			return -EINVAL;
++
++	/* 4:2:0 has one chroma sample per 2x2 pixels. */
++	new_state->src.x1 = ALIGN_DOWN(new_state->src.x1, 2 << 16);
++	new_state->src.y1 = ALIGN_DOWN(new_state->src.y1, 2 << 16);
++	new_state->src.x2 = ALIGN_DOWN(new_state->src.x2, 2 << 16);
++	new_state->src.y2 = ALIGN_DOWN(new_state->src.y2, 2 << 16);
++
++	/* The layer puts out two pixels per clock. */
++	new_state->dst.x2 -= drm_rect_width(&new_state->dst) & 1;
++
++	if (drm_rect_width(&new_state->src) < 16 << 16 ||
++	    drm_rect_height(&new_state->src) < 16 << 16 ||
++	    drm_rect_width(&new_state->dst) < 16 ||
++	    drm_rect_height(&new_state->dst) < 16)
++		return -EINVAL;
++
++	return 0;
++}
++
++static const struct drm_plane_helper_funcs histb_vdp4_video_helper_funcs = {
++	.atomic_check		= histb_vdp4_video_atomic_check,
++	.atomic_update		= histb_vdp4_video_atomic_update,
++	.atomic_disable		= histb_vdp4_video_atomic_disable,
++};
++
++static int histb_vdp4_video_init(struct histb_vdp4_display *disp)
++{
++	struct drm_plane *plane = &disp->video;
++	int ret;
++
++	ret = drm_universal_plane_init(disp->base.drm, plane,
++				       drm_crtc_mask(&disp->base.crtc),
++				       &histb_vdp4_plane_funcs,
++				       histb_vdp4_video_formats,
++				       ARRAY_SIZE(histb_vdp4_video_formats),
++				       NULL, DRM_PLANE_TYPE_OVERLAY, "video");
++	if (ret)
++		return ret;
++	drm_plane_helper_add(plane, &histb_vdp4_video_helper_funcs);
++
++	ret = drm_plane_create_alpha_property(plane);
++	if (ret)
++		return ret;
++
++	return drm_plane_create_color_properties(plane,
++						 BIT(DRM_COLOR_YCBCR_BT601) |
++						 BIT(DRM_COLOR_YCBCR_BT709) |
++						 BIT(DRM_COLOR_YCBCR_BT2020),
++						 BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
++						 BIT(DRM_COLOR_YCBCR_FULL_RANGE),
++						 DRM_COLOR_YCBCR_BT709,
++						 DRM_COLOR_YCBCR_LIMITED_RANGE);
++}
++
++/* ------------------------------------------------------------------ */
+ /* CRTC (DHD0 channel)                                                 */
+ /* ------------------------------------------------------------------ */
+ 
+@@ -702,6 +1347,12 @@
+ 					  pstate->alpha >> 8);
+ 	}
+ 
++	pstate = crtc_to_display(crtc)->video.state;
++	if (pstate->crtc == crtc && pstate->visible)
++		histb_vdp4_video_set(vdp, pstate);
++	else
++		histb_vdp4_video_disable(vdp);
++
+ 	/* G0 is latched; now start the interface, as VDP_DISP_SetIntfEnable. */
+ 	vo_write(vdp, HD_CTRL, MV310_DHD0_CTRL_DEFAULT | DHD_CTRL_INTF_EN);
+ 
+@@ -1042,6 +1693,10 @@
+ 		goto err_pm_put;
+ 	}
+ 
++	ret = histb_vdp4_zme_init(vdp);
++	if (ret)
++		goto err_pm_put;
++
+ 	/*
+ 	 * Clear any latched status and mask every source before requesting the
+ 	 * line: a pending bit arriving on an unmasked line makes the core
+@@ -1085,7 +1740,7 @@
+ 	disp->vdp = vdp;
+ 	WRITE_ONCE(vdp->disp, disp);
+ 
+-	return 0;
++	return histb_vdp4_video_init(disp);
+ }
+ 
+ static const struct histb_vdp_ops histb_vdp4_ops = {
+diff --git a/drivers/gpu/drm/histb/histb-vdp-core.c b/drivers/gpu/drm/histb/histb-vdp-core.c
+--- a/drivers/gpu/drm/histb/histb-vdp-core.c
++++ b/drivers/gpu/drm/histb/histb-vdp-core.c
+@@ -47,10 +47,19 @@
+ 
+ DEFINE_DRM_GEM_DMA_FOPS(histb_vdp_fops);
+ 
++/* The layers fetch lines in units of 16 bytes. */
++static int histb_vdp_dumb_create(struct drm_file *file, struct drm_device *drm,
++				 struct drm_mode_create_dumb *args)
++{
++	args->pitch = ALIGN(DIV_ROUND_UP(args->width * args->bpp, 8), 16);
++
++	return drm_gem_dma_dumb_create_internal(file, drm, args);
++}
++
+ static const struct drm_driver histb_vdp_driver = {
+ 	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+ 	.fops			= &histb_vdp_fops,
+-	DRM_GEM_DMA_DRIVER_OPS,
++	DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(histb_vdp_dumb_create),
+ 	DRM_FBDEV_DMA_DRIVER_OPS,
+ 	.name			= "histb-vdp",
+ 	.desc			= "HiSTB VDP display engine",

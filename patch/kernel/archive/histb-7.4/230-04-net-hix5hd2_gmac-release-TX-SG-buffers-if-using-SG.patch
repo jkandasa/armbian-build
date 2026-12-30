@@ -1,0 +1,36 @@
+From 3d69d7d6ff9851c7d9f12f899006450531b05886 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: Thu, 26 Nov 2026 18:22:06 +0800
+Subject: [PATCH 4/5] net: hix5hd2_gmac: release TX SG buffers if using SG
+
+The commit in question added scatter-gather feature for TX queues, but
+left the release path in hix5hd2_free_dma_desc_rings() untouched.
+
+Fix it by mirroring hix5hd2_xmit_reclaim().
+
+Fixes: e5222b1c3f21 ("net: hix5hd2_gmac: add tx scatter-gather feature")
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+---
+ drivers/net/ethernet/hisilicon/hix5hd2_gmac.c |   11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+--- a/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
++++ b/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
+@@ -816,9 +816,14 @@ static void hix5hd2_free_dma_desc_rings(
+ 		if (skb == NULL)
+ 			continue;
+ 
+-		desc = priv->tx_bq.desc + i;
+-		addr = le32_to_cpu(desc->buff_addr);
+-		dma_unmap_single(priv->dev, addr, skb->len, DMA_TO_DEVICE);
++		if (skb_shinfo(skb)->nr_frags) {
++			hix5hd2_clean_sg_desc(priv, skb, i);
++		} else {
++			desc = priv->tx_bq.desc + i;
++			addr = le32_to_cpu(desc->buff_addr);
++			dma_unmap_single(priv->dev, addr, skb->len,
++					 DMA_TO_DEVICE);
++		}
+ 		dev_kfree_skb_any(skb);
+ 		priv->tx_skb[i] = NULL;
+ 	}

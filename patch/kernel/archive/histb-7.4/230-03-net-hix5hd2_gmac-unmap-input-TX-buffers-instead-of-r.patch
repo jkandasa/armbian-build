@@ -1,0 +1,30 @@
+From 808afe70cdc8dbc130359d21e5354d2f00e33e12 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: Thu, 26 Nov 2026 17:17:27 +0800
+Subject: [PATCH 3/5] net: hix5hd2_gmac: unmap input TX buffers instead of
+ returned ones
+
+hix5hd2_free_dma_desc_rings() released DMA addresses from tx_rq, the
+"return queue", which may be consumed and freed in an earlier round, or
+leaves some buffers unconsumed from the input queue, resulting in memory
+corruption or a leak.
+
+Read the addresses from the input queue, tx_bq, instead.
+
+Fixes: 57c5bc9ad7d7 ("net: hisilicon: add hix5hd2 mac driver")
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+---
+ drivers/net/ethernet/hisilicon/hix5hd2_gmac.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
++++ b/drivers/net/ethernet/hisilicon/hix5hd2_gmac.c
+@@ -816,7 +816,7 @@ static void hix5hd2_free_dma_desc_rings(
+ 		if (skb == NULL)
+ 			continue;
+ 
+-		desc = priv->tx_rq.desc + i;
++		desc = priv->tx_bq.desc + i;
+ 		addr = le32_to_cpu(desc->buff_addr);
+ 		dma_unmap_single(priv->dev, addr, skb->len, DMA_TO_DEVICE);
+ 		dev_kfree_skb_any(skb);

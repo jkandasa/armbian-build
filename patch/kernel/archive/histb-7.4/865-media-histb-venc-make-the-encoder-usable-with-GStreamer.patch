@@ -1,0 +1,552 @@
+Subject: [PATCH] media: histb-venc: make the encoder usable with GStreamer
+
+GStreamer crashes on heights that are not a multiple of 32. Streams have no
+colour description, and the module unload causes an oops. H.264 and H.265
+encoding now works for all tested sizes from 256x144 to 1920x1080.
+---
+diff --git a/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_bitstream.c b/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_bitstream.c
+--- a/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_bitstream.c
++++ b/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_bitstream.c
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/string.h>
+ #include <linux/unaligned.h>
+ 
+@@ -150,6 +151,16 @@
+ 	return 0;
+ }
+ 
++/* The level number of a V4L2_MPEG_VIDEO_H264_LEVEL_* value. */
++static u8 histb_venc_v5_level_idc(unsigned int level)
++{
++	static const u8 idc[] = {
++		10, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51,
++	};
++
++	return level < ARRAY_SIZE(idc) ? idc[level] : 0;
++}
++
+ /*
+  * The syntax's own profile number, in the order the image names the profiles.
+  */
+@@ -160,6 +171,19 @@
+ 	return profile < ARRAY_SIZE(idc) ? idc[profile] : 66;
+ }
+ 
++/* H.264 and HEVC share this part of the VUI. */
++static void histb_venc_v5_signal_type(struct histb_venc_v5_bits *bits,
++				      const struct histb_venc_v5_frame *frame)
++{
++	histb_venc_v5_put(bits, 1, 1);	/* video_signal_type_present */
++	histb_venc_v5_put(bits, 5, 3);	/* video_format: unspecified */
++	histb_venc_v5_put(bits, frame->full_range, 1);
++	histb_venc_v5_put(bits, 1, 1);	/* colour_description_present */
++	histb_venc_v5_put(bits, frame->primaries, 8);
++	histb_venc_v5_put(bits, frame->transfer, 8);
++	histb_venc_v5_put(bits, frame->matrix, 8);
++}
++
+ static void histb_venc_v5_sps(struct histb_venc_v5_bits *bits,
+ 			      const struct histb_venc_v5_frame *frame,
+ 			      u8 level, bool direct8x8)
+@@ -211,18 +235,18 @@
+ 	}
+ 
+ 	/*
+-	 * A timing-only VUI: it names the picture rate and no signalling, so a
++	 * The VUI names the colours and the picture rate, so a
+ 	 * reader knows what frame interval the coded rate was matched to. One
+ 	 * tick per field, twice the frame rate of ticks in a second.
+ 	 */
+ 	histb_venc_v5_put(bits, 1, 1);	/* vui_parameters_present */
+ 	histb_venc_v5_put(bits, 0, 1);	/* aspect_ratio_info_present */
+ 	histb_venc_v5_put(bits, 0, 1);	/* overscan_info_present */
+-	histb_venc_v5_put(bits, 0, 1);	/* video_signal_type_present */
++	histb_venc_v5_signal_type(bits, frame);
+ 	histb_venc_v5_put(bits, 0, 1);	/* chroma_loc_info_present */
+ 	histb_venc_v5_put(bits, 1, 1);	/* timing_info_present */
+-	histb_venc_v5_put(bits, 1, 32);	/* num_units_in_tick */
+-	histb_venc_v5_put(bits, 2 * fps / fps_den, 32);	/* time_scale */
++	histb_venc_v5_put(bits, fps_den, 32);	/* num_units_in_tick */
++	histb_venc_v5_put(bits, 2 * fps, 32);	/* time_scale */
+ 	histb_venc_v5_put(bits, 1, 1);	/* fixed_frame_rate */
+ 	histb_venc_v5_put(bits, 0, 1);	/* nal_hrd_parameters_present */
+ 	histb_venc_v5_put(bits, 0, 1);	/* vcl_hrd_parameters_present */
+@@ -326,7 +350,39 @@
+  * what the core's sizes require; one short-term reference one picture back,
+  * temporal motion vectors on, and PCM on because the vendor stream declares it.
+  */
++/* The lowest Main tier level that allows this picture, rate and budget. */
++static unsigned int
++histb_venc_v5_hevc_min_level(const struct histb_venc_v5_frame *frame)
++{
++	static const struct {
++		u32 luma_ps;
++		u32 luma_sr;
++		u32 br_kbps;
++		u8 idc;
++	} levels[] = {
++		{ 36864, 552960, 128, 30 },
++		{ 122880, 3686400, 1500, 60 },
++		{ 245760, 7372800, 3000, 63 },
++		{ 552960, 16588800, 6000, 90 },
++		{ 983040, 33177600, 10000, 93 },
++		{ 2228224, 66846720, 12000, 120 },
++		{ 2228224, 133693440, 20000, 123 },
++		{ 8912896, 267386880, 25000, 150 },
++	};
++	u32 ps = ALIGN(frame->width, 8) * ALIGN(frame->height, 8);
++	u64 sr = div_u64((u64)ps * frame->fps_num, frame->fps_den ?: 1);
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(levels); i++)
++		if (ps <= levels[i].luma_ps && sr <= levels[i].luma_sr &&
++		    frame->bitrate / 1000 <= levels[i].br_kbps)
++			return levels[i].idc;
++
++	return 153;
++}
++
+ static void histb_venc_v5_hevc_sps(struct histb_venc_v5_bits *bits,
++				 const struct histb_venc_v5_frame *frame,
+ 				 unsigned int width, unsigned int height,
+ 				 bool msp, unsigned int level_idc,
+ 				 unsigned int fps_num, unsigned int fps_den)
+@@ -385,15 +441,15 @@
+ 	histb_venc_v5_put(bits, msp ? 0 : 1, 1);	/* sps_temporal_mvp_enabled_flag */
+ 	histb_venc_v5_put(bits, 0, 1);		/* strong_intra_smoothing_enabled */
+ 	/*
+-	 * A timing-only VUI, the sequence parameter set's counterpart of the
+-	 * H.264 one: the clock is the picture rate itself, there is no signalling
++	 * A VUI with the colours and the timing, the sequence parameter set's counterpart of the
++	 * H.264 one: the clock is the picture rate itself, there are no fields
+ 	 * and no buffering model, so a reader learns the interval the coded rate
+ 	 * was matched to and nothing else.
+ 	 */
+ 	histb_venc_v5_put(bits, 1, 1);		/* vui_parameters_present_flag */
+ 	histb_venc_v5_put(bits, 0, 1);		/* aspect_ratio_info_present */
+ 	histb_venc_v5_put(bits, 0, 1);		/* overscan_info_present */
+-	histb_venc_v5_put(bits, 0, 1);		/* video_signal_type_present */
++	histb_venc_v5_signal_type(bits, frame);
+ 	histb_venc_v5_put(bits, 0, 1);		/* chroma_loc_info_present */
+ 	histb_venc_v5_put(bits, 0, 1);		/* neutral_chroma_indication */
+ 	histb_venc_v5_put(bits, 0, 1);		/* field_seq_flag */
+@@ -512,13 +568,15 @@
+ 	struct histb_venc_v5_bits vps = { };
+ 	bool hevc = frame->protocol == V500_PROTOCOL_HEVC;
+ 	bool msp = frame->hevc_profile == V500_HEVC_PROFILE_MSP;
+-	unsigned int level_idc = histb_venc_v5_hevc_level_idc(frame->hevc_level);
++	unsigned int level_idc =
++		max(histb_venc_v5_hevc_level_idc(frame->hevc_level),
++		    histb_venc_v5_hevc_min_level(frame));
+ 	unsigned int first;
+ 	size_t used = 0;
+ 
+ 	if (hevc) {
+ 		histb_venc_v5_hevc_vps(&vps, msp, level_idc);
+-		histb_venc_v5_hevc_sps(&sps, frame->width, frame->height, msp,
++		histb_venc_v5_hevc_sps(&sps, frame, frame->width, frame->height, msp,
+ 				     level_idc,
+ 				     max_t(unsigned int, frame->fps_num, 1),
+ 				     frame->fps_den);
+@@ -535,6 +593,7 @@
+ 					frame->bitrate / 1000, &direct8x8);
+ 		if (!level)
+ 			return -E2BIG;
++		level = max(level, histb_venc_v5_level_idc(frame->level));
+ 		histb_venc_v5_sps(&sps, frame, level, direct8x8);
+ 		histb_venc_v5_pps(&pps, frame->cabac,
+ 				frame->profile == V500_H264_PROFILE_HIGH);
+diff --git a/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5.h b/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5.h
+--- a/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5.h
++++ b/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5.h
+@@ -183,6 +183,13 @@
+ 	unsigned int bitrate;
+ 	unsigned int fps_num;
+ 	unsigned int fps_den;
++	/* Colour description for the VUI, in the numbers of ISO/IEC 23091-2. */
++	u8 primaries;
++	u8 transfer;
++	u8 matrix;
++	bool full_range;
++	/* The lowest H.264 level that the client accepts. */
++	unsigned int level;
+ 	unsigned int start_qp;
+ 	unsigned int min_qp;
+ 	unsigned int max_qp;
+@@ -258,6 +265,11 @@
+ 	unsigned int		hevc_level;
+ 	unsigned int		fps_num;
+ 	unsigned int		fps_den;
++	unsigned int		h264_level;
++	/* The height the client asked for, before the padding. */
++	unsigned int		visible_h;
++	/* The bitstream buffer size the client asked for. */
++	u32			cap_size;
+ 	unsigned int		rc_qp;
+ 	unsigned int		user_min_qp;
+ 	unsigned int		user_max_qp;
+diff --git a/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_v4l2.c b/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_v4l2.c
+--- a/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_v4l2.c
++++ b/drivers/media/platform/hisilicon/histb-venc/histb_venc_v5_v4l2.c
+@@ -50,6 +50,7 @@
+ 	V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+ 	V4L2_CID_MPEG_VIDEO_BITRATE,
+ 	V4L2_CID_MPEG_VIDEO_H264_PROFILE,
++	V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+ 	V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE,
+ 	V4L2_CID_MPEG_VIDEO_H264_MIN_QP,
+ 	V4L2_CID_MPEG_VIDEO_H264_MAX_QP,
+@@ -205,6 +206,23 @@
+ 	histb_venc_v5_coded_dims(ctx, &ctx->frame.width, &ctx->frame.height);
+ }
+ 
++/* Take a new source picture and select the part the client asked for. */
++static void histb_venc_v5_set_picture(struct histb_venc_v5_ctx *ctx, u32 height)
++{
++	const struct v4l2_pix_format_mplane *pix =
++		&ctx->fmt[V500_FMT_OUTPUT].fmt.pix_mp;
++
++	ctx->src_w = pix->width;
++	ctx->src_h = pix->height;
++	ctx->visible_h = ALIGN_DOWN(clamp(height, 128U, 1088U), 2);
++	ctx->crop = (struct v4l2_rect){ 0 };
++	if (ctx->visible_h != ctx->src_h) {
++		ctx->crop.width = ctx->src_w;
++		ctx->crop.height = ctx->visible_h;
++	}
++	histb_venc_v5_apply_geometry(ctx);
++}
++
+ static int histb_venc_v5_try_fmt(struct histb_venc_v5_ctx *ctx,
+ 				 struct v4l2_format *fmt)
+ {
+@@ -226,8 +244,22 @@
+ 	} else if (pix->pixelformat != V4L2_PIX_FMT_HEVC) {
+ 		pix->pixelformat = V4L2_PIX_FMT_H264;
+ 	}
++	/* The padding rows are part of the buffer; the crop hides them. */
++	if (fmt->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		pix->height = coded;
+ 	pix->field = V4L2_FIELD_NONE;
+-	pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
++	if (fmt->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
++		/* The core does not convert colours. */
++		const struct v4l2_pix_format_mplane *src =
++			&ctx->fmt[V500_FMT_OUTPUT].fmt.pix_mp;
++
++		pix->colorspace = src->colorspace;
++		pix->xfer_func = src->xfer_func;
++		pix->ycbcr_enc = src->ycbcr_enc;
++		pix->quantization = src->quantization;
++	} else if (pix->colorspace == V4L2_COLORSPACE_DEFAULT) {
++		pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
++	}
+ 	pix->plane_fmt[0].bytesperline = 0;
+ 
+ 	if (fmt->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+@@ -286,10 +318,81 @@
+ 	return 0;
+ }
+ 
++/* Name the colours of the source with the numbers the bitstream uses. */
++static void histb_venc_v5_set_colours(struct histb_venc_v5_ctx *ctx)
++{
++	const struct v4l2_pix_format_mplane *pix =
++		&ctx->fmt[V500_FMT_OUTPUT].fmt.pix_mp;
++	struct histb_venc_v5_frame *frame = &ctx->frame;
++	u32 xfer = pix->xfer_func, enc = pix->ycbcr_enc;
++	u32 quant = pix->quantization;
++
++	if (xfer == V4L2_XFER_FUNC_DEFAULT)
++		xfer = V4L2_MAP_XFER_FUNC_DEFAULT(pix->colorspace);
++	if (enc == V4L2_YCBCR_ENC_DEFAULT)
++		enc = V4L2_MAP_YCBCR_ENC_DEFAULT(pix->colorspace);
++	if (quant == V4L2_QUANTIZATION_DEFAULT)
++		quant = V4L2_MAP_QUANTIZATION_DEFAULT(false, pix->colorspace,
++						      enc);
++
++	switch (pix->colorspace) {
++	case V4L2_COLORSPACE_REC709:
++	case V4L2_COLORSPACE_SRGB:
++	case V4L2_COLORSPACE_JPEG:
++		frame->primaries = 1;
++		break;
++	case V4L2_COLORSPACE_470_SYSTEM_BG:
++		frame->primaries = 5;
++		break;
++	case V4L2_COLORSPACE_SMPTE170M:
++		frame->primaries = 6;
++		break;
++	case V4L2_COLORSPACE_BT2020:
++		frame->primaries = 9;
++		break;
++	default:
++		frame->primaries = 2;
++		break;
++	}
++
++	switch (xfer) {
++	case V4L2_XFER_FUNC_709:
++		frame->transfer = 1;
++		break;
++	case V4L2_XFER_FUNC_SRGB:
++		frame->transfer = 13;
++		break;
++	case V4L2_XFER_FUNC_SMPTE2084:
++		frame->transfer = 16;
++		break;
++	default:
++		frame->transfer = 2;
++		break;
++	}
++
++	switch (enc) {
++	case V4L2_YCBCR_ENC_601:
++		frame->matrix = 6;
++		break;
++	case V4L2_YCBCR_ENC_709:
++		frame->matrix = 1;
++		break;
++	case V4L2_YCBCR_ENC_BT2020:
++		frame->matrix = 9;
++		break;
++	default:
++		frame->matrix = 2;
++		break;
++	}
++
++	frame->full_range = quant == V4L2_QUANTIZATION_FULL_RANGE;
++}
++
+ /*
+  * The capture queue's format is the coded window, so it follows the output
+  * picture whenever the queue is free to be set again. What the queue owns is
+- * which syntax to code, and that carries over.
++ * which syntax to code and the buffer size the client asked for, and those
++ * carry over.
+  */
+ static void histb_venc_v5_reset_cap_fmt(struct histb_venc_v5_ctx *ctx)
+ {
+@@ -299,6 +402,7 @@
+ 	memset(cap, 0, sizeof(*cap));
+ 	cap->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ 	cap->fmt.pix_mp.pixelformat = fourcc;
++	cap->fmt.pix_mp.plane_fmt[0].sizeimage = ctx->cap_size;
+ 	histb_venc_v5_coded_dims(ctx, &cap->fmt.pix_mp.width,
+ 				 &cap->fmt.pix_mp.height);
+ 	histb_venc_v5_try_fmt(ctx, cap);
+@@ -352,7 +456,7 @@
+ 	struct histb_venc_v5_ctx *ctx = file_to_ctx(file);
+ 	struct vb2_queue *q = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, f->type);
+ 	struct vb2_queue *peer;
+-	u32 sizeimage;
++	u32 sizeimage, height = f->fmt.pix_mp.height;
+ 	int ret;
+ 
+ 	if (vb2_is_busy(q))
+@@ -366,10 +470,7 @@
+ 		/* A selection is a rectangle in the picture it was set
+ 		 * against; a new picture retires it.
+ 		 */
+-		ctx->crop = (struct v4l2_rect){ 0 };
+-		ctx->src_w = f->fmt.pix_mp.width;
+-		ctx->src_h = f->fmt.pix_mp.height;
+-		histb_venc_v5_apply_geometry(ctx);
++		histb_venc_v5_set_picture(ctx, height);
+ 
+ 		/* The coded window follows the picture while it is free. */
+ 		peer = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+@@ -389,8 +490,7 @@
+ 	ret = histb_venc_v5_try_fmt(ctx, f);
+ 	if (ret)
+ 		return ret;
+-	if (sizeimage > f->fmt.pix_mp.plane_fmt[0].sizeimage)
+-		f->fmt.pix_mp.plane_fmt[0].sizeimage = sizeimage;
++	ctx->cap_size = sizeimage;
+ 	ctx->hevc = f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC;
+ 	ctx->fmt[V500_FMT_CAPTURE] = *f;
+ 
+@@ -424,9 +524,12 @@
+ 
+ 	switch (s->target) {
+ 	case V4L2_SEL_TGT_CROP:
+-	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 		s->r = (ctx->crop.width && ctx->crop.height) ? ctx->crop : full;
+ 		break;
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		s->r = full;
++		s->r.height = ctx->visible_h;
++		break;
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+ 		s->r = full;
+ 		break;
+@@ -459,9 +562,8 @@
+ 
+ 	/*
+ 	 * The core walks the source in whole macroblocks, so the origin is
+-	 * macroblock aligned and the extent rounded down to one; the parameter
+-	 * set still trims the picture when the extent is not a whole number of
+-	 * them. A planar chroma plane is addressed at half the luma rate, so its
++	 * macroblock aligned. The parameter set trims the picture when the
++	 * extent is not a whole number of them. A planar chroma plane is addressed at half the luma rate, so its
+ 	 * horizontal origin has to stay a whole 16 bytes up too, which is the
+ 	 * alignment the reference asks of every source address.
+ 	 */
+@@ -472,8 +574,8 @@
+ 		return -EINVAL;
+ 	r.left = round_down(r.left, align);
+ 	r.top = round_down(r.top, V500_BLOCK_ALIGN);
+-	r.width = round_down(r.width, V500_BLOCK_ALIGN);
+-	r.height = round_down(r.height, V500_BLOCK_ALIGN);
++	r.width = round_down(r.width, 2);
++	r.height = round_down(r.height, 2);
+ 	if (r.width < (ctx->hevc ? 128u : 256u) || r.height < 128 ||
+ 	    r.left + r.width > ctx->src_w || r.top + r.height > ctx->src_h)
+ 		return -EINVAL;
+@@ -633,6 +735,35 @@
+ 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, vbuf);
+ }
+ 
++static void histb_venc_v5_return_buffers(struct vb2_queue *q,
++					 enum vb2_buffer_state state)
++{
++	struct histb_venc_v5_ctx *ctx = vb2_get_drv_priv(q);
++	unsigned int i;
++
++	while (true) {
++		struct vb2_v4l2_buffer *vbuf;
++
++		if (V4L2_TYPE_IS_OUTPUT(q->type))
++			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
++		else
++			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
++
++		if (!vbuf)
++			break;
++
++		v4l2_m2m_buf_done(vbuf, state);
++	}
++
++	/* A buffer the mem2mem lists no longer carry is still ours to return. */
++	for (i = 0; i < vb2_get_num_buffers(q); i++) {
++		struct vb2_buffer *vb = vb2_get_buffer(q, i);
++
++		if (vb != NULL && vb->state == VB2_BUF_STATE_ACTIVE)
++			vb2_buffer_done(vb, state);
++	}
++}
++
+ static int histb_venc_v5_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct histb_venc_v5_ctx *ctx = vb2_get_drv_priv(q);
+@@ -649,8 +780,10 @@
+ 	 * pairs, so nothing below the picture it can name starts here. Say so
+ 	 * at the point the geometry is frozen rather than code a broken stream.
+ 	 */
+-	if (width < min_width || height < 128)
++	if (width < min_width || height < 128) {
++		histb_venc_v5_return_buffers(q, VB2_BUF_STATE_QUEUED);
+ 		return -EINVAL;
++	}
+ 
+ 	mutex_lock(&enc->lock);
+ 	if (!enc->ctx) {
+@@ -675,6 +808,8 @@
+ 	/* A stream restarted after a drain is not the tail of the old one. */
+ 	if (!ret)
+ 		v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
++	else
++		histb_venc_v5_return_buffers(q, VB2_BUF_STATE_QUEUED);
+ 
+ 	return ret;
+ }
+@@ -683,29 +818,8 @@
+ {
+ 	struct histb_venc_v5_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct histb_venc_v5 *enc = histb_venc_v5_of_ctx(ctx);
+-	unsigned int i;
+-
+-	while (true) {
+-		struct vb2_v4l2_buffer *vbuf;
+-
+-		if (V4L2_TYPE_IS_OUTPUT(q->type))
+-			vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+-		else
+-			vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+ 
+-		if (!vbuf)
+-			break;
+-
+-		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+-	}
+-
+-	/* A buffer the mem2mem lists no longer carry is still ours to return. */
+-	for (i = 0; i < vb2_get_num_buffers(q); i++) {
+-		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+-
+-		if (vb != NULL && vb->state == VB2_BUF_STATE_ACTIVE)
+-			vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+-	}
++	histb_venc_v5_return_buffers(q, VB2_BUF_STATE_ERROR);
+ 
+ 	mutex_lock(&enc->lock);
+ 	if (enc->ctx == ctx)
+@@ -816,6 +930,9 @@
+ 	case V4L2_CID_MPEG_VIDEO_H264_PROFILE:
+ 		ctx->profile = ctrl->val;
+ 		break;
++	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
++		ctx->h264_level = ctrl->val;
++		break;
+ 	case V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE:
+ 		ctx->cabac = ctrl->val == V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC;
+ 		break;
+@@ -867,6 +984,11 @@
+ 			       V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+ 			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH, profile_mask,
+ 			       V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE);
++	/* The stream gets a higher level if the picture needs one. */
++	v4l2_ctrl_new_std_menu(hdl, &histb_venc_v5_ctrl_ops,
++			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_5_1, 0,
++			       V4L2_MPEG_VIDEO_H264_LEVEL_1_0);
+ 	/*
+ 	 * The entropy coder is the core's own switch, not a consequence of the
+ 	 * profile, so both forms are offered for every profile that allows it.
+@@ -962,10 +1084,12 @@
+ 	frame->cabac = !ctx->hevc && ctx->cabac;
+ 	frame->hevc_profile = ctx->hevc_profile;
+ 	frame->hevc_level = ctx->hevc_level;
++	frame->level = ctx->h264_level;
+ 	/* The parameter sets name the rate and the budget with these. */
+ 	frame->bitrate = ctx->bitrate;
+ 	frame->fps_num = ctx->fps_num;
+ 	frame->fps_den = ctx->fps_den;
++	histb_venc_v5_set_colours(ctx);
+ 
+ 	/*
+ 	 * The crop moves the read origin, and the picture the core codes is the
+@@ -1549,9 +1673,8 @@
+ 		V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ 	histb_venc_v5_try_fmt(ctx, &ctx->fmt[V500_FMT_OUTPUT]);
+ 	histb_venc_v5_try_fmt(ctx, &ctx->fmt[V500_FMT_CAPTURE]);
+-	ctx->src_w = ctx->fmt[V500_FMT_OUTPUT].fmt.pix_mp.width;
+-	ctx->src_h = ctx->fmt[V500_FMT_OUTPUT].fmt.pix_mp.height;
+-	histb_venc_v5_apply_geometry(ctx);
++	histb_venc_v5_set_picture(ctx,
++				  ctx->fmt[V500_FMT_OUTPUT].fmt.pix_mp.height);
+ 
+ 	ret = histb_venc_v5_init_ctrls(ctx);
+ 	if (ret)
+@@ -1606,6 +1729,7 @@
+ void histb_venc_v5_v4l2_exit(struct histb_venc_v5 *enc)
+ {
+ 	enc->removing = true;
++	media_device_unregister(&enc->mdev);
+ 	video_unregister_device(&enc->vfd);
+ 	/*
+ 	 * An open file handle still owns driver state, and its release

@@ -1,0 +1,161 @@
+From 995dbedfbf4e422b6389c6013df310a53622ae9d Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: Wed, 21 Oct 2026 14:36:43 +0800
+Subject: [PATCH 2/2] ARM: dts: hisilicon: add the Huawei AR513W board
+
+The SoC file above needs a board that switches things on.
+
+The AR513W-V3M8 (bigfish) is a Hi3716CV200 board: console on uart0, 1
+GiB NAND, the JPEG pair and the video codecs enabled taking their
+buffers from the default CMA area, and the RGMII MAC that reaches the
+router SoC through the switch fabric declared as a fixed link. The
+three PMOC PWM converters that make the SoC's rails live here, the CPU
+one with the vendor's 10 ms settling time: the reference voltage
+follows a 100 Hz PWM through a filter, and without it the OPP core
+raises the clock as soon as the duty register is written -- a 400 MHz
+to 1.2 GHz step killed the kernel within a second, six times out of
+six. Describe the board and gate its DTB on ARCH_HIX5HD2.
+
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+---
+--- a/arch/arm/boot/dts/hisilicon/Makefile
++++ b/arch/arm/boot/dts/hisilicon/Makefile
+@@ -8,6 +8,7 @@ dtb-$(CONFIG_ARCH_HIP04) += \
+ dtb-$(CONFIG_ARCH_HISI) += \
+ 	hi3519-demb.dtb
+ dtb-$(CONFIG_ARCH_HIX5HD2) += \
+-	hisi-x5hd2-dkb.dtb
++	hisi-x5hd2-dkb.dtb \
++	hi3716cv200-ar513w.dtb
+ dtb-$(CONFIG_ARCH_SD5203) += \
+ 	sd5203.dtb
+--- /dev/null
++++ b/arch/arm/boot/dts/hisilicon/hi3716cv200-ar513w.dts
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * Huawei AR513W-V3M8: Hi3716CV200 (bigfish) with 1 GiB NAND,
++ * console on uart0. The NAND partition table belongs to the
++ * platform that owns it and is not described here.
++ */
++
++/dts-v1/;
++
++#include "hisi-x5hd2.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++
++/ {
++	model = "Huawei AR513W-V3M8 (Hi3716CV200)";
++	compatible = "hisilicon,ar513w", "hisilicon,hi3716cv200",
++	"hisilicon,hix5hd2";
++};
++
++/*
++ * The three PMOC PWM converters. They rise as the duty cycle falls, hence
++ * the inverted pwm-dutycycle-range, and the signals they take are &pmoc's
++ * PWM0 to PWM2: CPU (PMC6), core (PMC7), GPU (PMC8). The 10 ms settling
++ * time on the CPU converter is the vendor's: the reference voltage follows
++ * a 100 Hz PWM through a filter, and without it the OPP core raises the clock
++ * as soon as the duty register is written -- on this board a 400 MHz to 1.2 GHz
++ * step killed the kernel within a second, six times out of six
++ * (2026-11-26).
++ */
++/ {
++	vddcpu: regulator-cpu {
++		compatible = "pwm-regulator";
++		pwms = <&pmoc 0 10000>;
++		pwm-dutycycle-range = <100 0>;
++		regulator-name = "vdd-cpu";
++		regulator-min-microvolt = <900000>;
++		regulator-max-microvolt = <1315000>;
++		regulator-settling-time-up-us = <10000>;
++		regulator-always-on;
++	};
++
++	vddcore: regulator-core {
++		compatible = "pwm-regulator";
++		pwms = <&pmoc 1 10000>;
++		pwm-dutycycle-range = <100 0>;
++		regulator-name = "vdd-core";
++		regulator-min-microvolt = <900000>;
++		regulator-max-microvolt = <1205000>;
++		regulator-always-on;
++	};
++
++	vddgpu: regulator-gpu {
++		compatible = "pwm-regulator";
++		pwms = <&pmoc 2 10000>;
++		pwm-dutycycle-range = <100 0>;
++		regulator-name = "vdd-gpu";
++		regulator-min-microvolt = <900000>;
++		regulator-max-microvolt = <1320000>;
++		regulator-always-on;
++	};
++
++	cpus {
++		cpu@0 {
++			cpu-supply = <&vddcpu>;
++		};
++	};
++};
++
++/* The JPEG codec pair: transfers ran on this board. */
++&jpgd { status = "okay"; };
++&jpge { status = "okay"; };
++
++/*
++ * The video codecs. No `memory-region`: both queues are dma-contig
++ * and the driver binds the region that property names if there is
++ * one, but this kernel already reserves a 128 MiB default CMA area
++ * (CONFIG_CMA_SIZE_MBYTES), which is where the JPEG pair allocated
++ * on this board. A dedicated pool is only worth pricing in once a
++ * session needs more than that area can give.
++ */
++&vdec { status = "okay"; };
++&venc { status = "okay"; };
++
++/*
++ * gmac1 (RGMII) feeds the on-chip switch fabric, whose port 1 peer
++ * is the router SoC's own MAC: no PHY hangs off this bus (measured,
++ * MDIO address 1 reads back empty), so the link is declared fixed
++ * at 1000/full.
++ */
++&gmac1 {
++	status = "okay";
++
++	fixed-link {
++		speed = <1000>;
++		full-duplex;
++		pause;
++	};
++};
++
++/*
++ * The USB port power enables. Every boot starts with the vendor
++ * bootloader driving these low ("pull down the usb en"); its
++ * flash-boot path raises them again before jumping into the vendor
++ * kernel ("pull up the usb en pins again"), so a kernel booted
++ * through tftp/bootm never sees them high. Declare the vendor
++ * runtime shape here: gpio4 line 7 gates the path the disk
++ * enumerates on (with it low the roothubs see nothing; raising it
++ * alone brings the disk back at high speed), gpio17 line 4 gates
++ * the third port path (a full-speed device on ohci port 3).
++ * Measured on this board 2026-11-22.
++ */
++&gpio4 {
++	usb-en {
++		gpio-hog;
++		gpios = <7 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "usb-en";
++	};
++};
++
++&gpio17 {
++	usb-en-3 {
++		gpio-hog;
++		gpios = <4 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "usb-en-port3";
++	};
++};

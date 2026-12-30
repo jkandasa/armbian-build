@@ -1,0 +1,16 @@
+Subject: [PATCH] clk: hisilicon: hi3798mv200: add the audio DAC clock
+
+The Hi3798MV300 audio DAC can use its clock gate.
+---
+diff --git a/drivers/clk/hisilicon/crg-hi3798mv200.c b/drivers/clk/hisilicon/crg-hi3798mv200.c
+--- a/drivers/clk/hisilicon/crg-hi3798mv200.c
++++ b/drivers/clk/hisilicon/crg-hi3798mv200.c
+@@ -371,6 +371,8 @@
+ 	 * selector value.
+ 	 */
+ 	{ HI3798MV200_AIAO_CLK, "clk_aiao", "50m", 0, 0x118, 0, 0 },
++	/* Audio DAC of the Hi3798MV300. The vendor SDK names no parent. */
++	{ HI3798MV200_ADAC_CLK, "clk_adac", NULL, 0, 0x114, 0, 0 },
+ };
+ 
+ /*

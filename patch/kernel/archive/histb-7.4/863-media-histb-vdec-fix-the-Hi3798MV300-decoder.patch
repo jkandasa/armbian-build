@@ -1,0 +1,2234 @@
+Subject: [PATCH] media: histb-vdec: fix the Hi3798MV300 decoder
+
+H.264, H.265 and MPEG-2 pictures have errors, and decoding is slow. H.264 and
+H.265 output now matches the software decoder. MPEG-2 differs by 2 levels at
+most. One known case remains: H.265 lossless blocks together with SAO.
+---
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_bits.h b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_bits.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_bits.h
+@@ -0,0 +1,95 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Bit reader for NAL unit headers. It drops the emulation prevention bytes, so
++ * @count is a position in the RBSP.
++ */
++#ifndef _HISTB_VDEC_BITS_H_
++#define _HISTB_VDEC_BITS_H_
++
++#include <linux/bits.h>
++#include <linux/log2.h>
++#include <linux/types.h>
++
++struct histb_vdec_bits {
++	const u8	*buf;
++	u32		size;
++	u32		pos;
++	u32		count;
++	unsigned int	left;
++	unsigned int	zeros;
++	u8		cur;
++	bool		err;
++};
++
++static inline void histb_vdec_bits_init(struct histb_vdec_bits *b,
++					const u8 *buf, u32 size)
++{
++	*b = (struct histb_vdec_bits){ .buf = buf, .size = size };
++}
++
++static inline u32 histb_vdec_bit(struct histb_vdec_bits *b)
++{
++	if (b->left == 0) {
++		if (b->zeros >= 2 && b->pos < b->size &&
++		    b->buf[b->pos] == 0x03) {
++			b->pos++;
++			b->zeros = 0;
++		}
++		if (b->pos >= b->size) {
++			b->err = true;
++			return 0;
++		}
++		b->cur = b->buf[b->pos++];
++		b->zeros = b->cur ? 0 : b->zeros + 1;
++		b->left = 8;
++	}
++	b->left--;
++	b->count++;
++
++	return (b->cur >> b->left) & 1;
++}
++
++static inline u32 histb_vdec_bits_get(struct histb_vdec_bits *b, unsigned int n)
++{
++	u32 v = 0;
++
++	while (n--)
++		v = v << 1 | histb_vdec_bit(b);
++
++	return v;
++}
++
++static inline void histb_vdec_bits_skip(struct histb_vdec_bits *b, u32 n)
++{
++	while (n-- && !b->err)
++		histb_vdec_bit(b);
++}
++
++static inline u32 histb_vdec_bits_ue(struct histb_vdec_bits *b)
++{
++	unsigned int zeros = 0;
++
++	while (!histb_vdec_bit(b)) {
++		if (b->err || ++zeros > 31) {
++			b->err = true;
++			return 0;
++		}
++	}
++
++	return BIT(zeros) - 1 + histb_vdec_bits_get(b, zeros);
++}
++
++static inline s32 histb_vdec_bits_se(struct histb_vdec_bits *b)
++{
++	u32 v = histb_vdec_bits_ue(b);
++
++	return v & 1 ? (s32)(v / 2 + 1) : -(s32)(v / 2);
++}
++
++/* Ceil(Log2(n)), the length of a u(v) field that counts up to @n values. */
++static inline unsigned int histb_vdec_bits_len(u32 n)
++{
++	return n > 1 ? order_base_2(n) : 0;
++}
++
++#endif
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.c
+@@ -583,6 +583,7 @@
+ 	dst_vq->lock = &common->vdev_lock;
+ 	dst_vq->dev = gen->dma_dev(common);
+ 	dst_vq->min_queued_buffers = gen->min_queued_buffers;
++	dst_vq->allow_cache_hints = gen->cached_capture;
+ 
+ 	return vb2_queue_init(dst_vq);
+ }
+@@ -647,6 +648,26 @@
+ 
+ /* --------------------------------------------------------------- ioctls */
+ 
++/*
++ * Clients read frames with the CPU, so ask for cached memory. vb2 drops the
++ * flag for a queue that does not allow it.
++ */
++static int histb_vdec_reqbufs(struct file *file, void *priv,
++			      struct v4l2_requestbuffers *rb)
++{
++	rb->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
++
++	return v4l2_m2m_ioctl_reqbufs(file, priv, rb);
++}
++
++static int histb_vdec_create_bufs(struct file *file, void *priv,
++				  struct v4l2_create_buffers *create)
++{
++	create->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
++
++	return v4l2_m2m_ioctl_create_bufs(file, priv, create);
++}
++
+ static const struct v4l2_ioctl_ops histb_vdec_ioctl_ops = {
+ 	.vidioc_querycap = histb_vdec_querycap,
+ 	.vidioc_enum_framesizes = histb_vdec_enum_framesizes,
+@@ -661,10 +682,10 @@
+ 	.vidioc_s_fmt_vid_out_mplane = histb_vdec_s_fmt_out,
+ 	.vidioc_g_selection = histb_vdec_g_selection,
+ 
+-	.vidioc_reqbufs = v4l2_m2m_ioctl_reqbufs,
++	.vidioc_reqbufs = histb_vdec_reqbufs,
+ 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
+ 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
+-	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
++	.vidioc_create_bufs = histb_vdec_create_bufs,
+ 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
+ 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
+ 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.h b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.h
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.h
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_core.h
+@@ -112,6 +112,8 @@
+ 	unsigned int			max_height;
+ 	unsigned int			max_cap_buffers;
+ 	unsigned int			min_queued_buffers;
++	/* Give the client cached capture buffers. */
++	bool				cached_capture;
+ 	/* A capture queue deeper than the slot table is refused or clamped. */
+ 	bool				cap_full_einval;
+ 	bool				cap_clamp;
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_core.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_core.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_core.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_core.c
+@@ -44,8 +44,6 @@
+ static_assert(offsetof(struct histb_vdec_v5, common) == 0);
+ 
+ 
+-static bool histb_vdec_v5_frames_empty(const struct histb_vdec_v5_ctx *ctx);
+-
+ static const struct histb_vdec_v5_codec_ops *
+ histb_vdec_v5_ops(const void *p)
+ {
+@@ -123,10 +121,13 @@
+ 	 */
+ 	frame->size = histb_vdec_v5_frame_size(ctx, histb_vdec_cap_pix(ctx)->width,
+ 					     histb_vdec_cap_pix(ctx)->height);
+-	frame->va = dma_alloc_coherent(dec->dev, frame->size, &frame->dma,
+-				       GFP_KERNEL);
++	/* Cached, because the CPU reads the whole surface for each frame. */
++	frame->va = dma_alloc_noncoherent(dec->dev, frame->size, &frame->dma,
++					  DMA_FROM_DEVICE, GFP_KERNEL);
+ 	if (!frame->va)
+ 		return -ENOMEM;
++	dma_sync_single_for_device(dec->dev, frame->dma, frame->size,
++				   DMA_FROM_DEVICE);
+ 
+ 	/*
+ 	 * The slot ids are the protocol's to give, when a message needs them.
+@@ -148,16 +149,39 @@
+ 	if (ctx->frames[vb->index].va) {
+ 		struct histb_vdec_v5 *dec = histb_vdec_v5_of_ctx(ctx);
+ 
+-		dma_free_coherent(dec->dev, ctx->frames[vb->index].size,
+-				  ctx->frames[vb->index].va,
+-				  ctx->frames[vb->index].dma);
++		dma_free_noncoherent(dec->dev, ctx->frames[vb->index].size,
++				     ctx->frames[vb->index].va,
++				     ctx->frames[vb->index].dma,
++				     DMA_FROM_DEVICE);
+ 	}
+ 	ctx->frames[vb->index] = (struct histb_vdec_v5_frame){};
++}
++
++/*
++ * A cached copy of the bitstream for the parsers, which go through it byte by
++ * byte. The plane itself is uncached.
++ */
++const u8 *histb_vdec_v5_src_copy(struct histb_vdec_v5_ctx *ctx,
++				 struct vb2_buffer *vb)
++{
++	unsigned int off = vb->planes[0].data_offset;
++	size_t len = vb2_get_plane_payload(vb, 0) - off;
++	const u8 *va = vb2_plane_vaddr(vb, 0);
+ 
+-	if (histb_vdec_v5_frames_empty(ctx)) {
+-		ctx->apc_next = 0;
+-		ctx->pmv_next = 0;
++	if (va == NULL)
++		return NULL;
++	if (ctx->bounce_size < len) {
++		kvfree(ctx->bounce);
++		ctx->bounce_size = round_up(len, SZ_64K);
++		ctx->bounce = kvmalloc(ctx->bounce_size, GFP_KERNEL);
++		if (ctx->bounce == NULL) {
++			ctx->bounce_size = 0;
++			return NULL;
++		}
+ 	}
++	memcpy(ctx->bounce, va + off, len);
++
++	return ctx->bounce;
+ }
+ 
+ struct histb_vdec_v5_frame *
+@@ -169,18 +193,6 @@
+ 	return &ctx->frames[index];
+ }
+ 
+-static bool histb_vdec_v5_frames_empty(const struct histb_vdec_v5_ctx *ctx)
+-{
+-	unsigned int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(ctx->frames); i++) {
+-		if (ctx->frames[i].used)
+-			return false;
+-	}
+-
+-	return true;
+-}
+-
+ static unsigned int histb_vdec_v5_coded_mbs(const struct histb_vdec_v5_ctx *ctx)
+ {
+ 	const struct v4l2_pix_format_mplane *pix = histb_vdec_cap_pix(ctx);
+@@ -291,59 +303,100 @@
+ 	return true;
+ }
+ 
+-static inline unsigned int histb_vdec_v5_tile_luma(unsigned int row,
+-						 unsigned int col,
+-						 unsigned int pitch)
+-{
+-	unsigned int band = row / 16, r = row % 16;
+-	unsigned int tile = col / 256, c = col % 256;
+-	unsigned int group = c / 64, inner = c % 64;
+-	unsigned int sub = r / 4, line = r % 4;
+-	unsigned int block = (4 * group + sub) ^ group;
+-
+-	return band * pitch * 16 + tile * 4096 + block * 256 + line * 64 + inner;
+-}
+-
+-static inline unsigned int histb_vdec_v5_tile_chroma(unsigned int row,
+-						   unsigned int col,
+-						   unsigned int pitch,
+-						   unsigned int uv)
+-{
+-	unsigned int band = row / 8, r = row % 8;
+-	unsigned int byte = col * 2;
+-	unsigned int tile = byte / 256, c = byte % 256;
+-	unsigned int group = c / 64, inner = c % 64;
+-	unsigned int sub = r / 4, line = r % 4;
+-	unsigned int block = 2 * group + (sub ^ (group & 1));
+-
+-	return uv + band * pitch * 8 + tile * 2048 + block * 256 + line * 64 +
+-	       inner;
+-}
+-
+-static void histb_vdec_v5_detile_frame(const u8 *src, u8 *dst, unsigned int width,
+-				     unsigned int height, unsigned int pitch,
+-				     unsigned int uv, unsigned int stride)
+-{
+-	unsigned int row, col;
+-
+-	for (row = 0; row < height; row++)
+-		for (col = 0; col < width; col++)
+-			dst[row * stride + col] =
+-				src[histb_vdec_v5_tile_luma(row, col, pitch)];
+-	for (row = 0; row < height / 2; row++)
+-		for (col = 0; col < width / 2; col++) {
+-			unsigned int off =
+-				histb_vdec_v5_tile_chroma(row, col, pitch, uv);
+-			u8 *p = dst + stride * height + row * stride + 2 * col;
++/* A tile is 256 bytes wide. It holds blocks of four lines of 64 bytes. */
++#define V5R6_TILE_WIDTH	256
++#define V5R6_TILE_LINE	64
++
++static void histb_vdec_v5_copy_line(u8 *dst, const u8 *src, unsigned int len,
++				    bool swap)
++{
++	u64 line[V5R6_TILE_LINE / 8];
++	unsigned int i;
++
++	if (!swap) {
++		memcpy(dst, src, len);
++		return;
++	}
++
++	memcpy(line, src, V5R6_TILE_LINE);
++	for (i = 0; i < ARRAY_SIZE(line); i++)
++		line[i] = (line[i] & 0x00ff00ff00ff00ffULL) << 8 |
++			  (line[i] >> 8 & 0x00ff00ff00ff00ffULL);
++	memcpy(dst, line, len);
++}
+ 
+-			p[0] = src[off];
+-			p[1] = src[off + 1];
++/*
++ * Convert one band of @subs * 4 rows. The walk follows the order of the source
++ * in memory, because that is what the CPU can prefetch.
++ */
++static void histb_vdec_v5_detile_band(const struct histb_vdec_v5_detile *job,
++				      const u8 *src, u8 *dst, unsigned int rows,
++				      unsigned int subs, bool swap)
++{
++	unsigned int tile, block, line, col, row, group;
++
++	for (tile = 0; tile < job->width; tile += V5R6_TILE_WIDTH)
++		for (block = 0; block < 4 * subs; block++) {
++			group = block / subs;
++			col = tile + group * V5R6_TILE_LINE;
++			row = 4 * ((block ^ group) % subs);
++			for (line = 0; line < 4; line++, row++) {
++				if (col < job->width && row < rows)
++					histb_vdec_v5_copy_line(dst + row * job->stride + col,
++								src,
++								min(job->width - col,
++								    V5R6_TILE_LINE),
++								swap);
++				src += V5R6_TILE_LINE;
++			}
+ 		}
+ }
+ 
++static void histb_vdec_v5_detile_part(const struct histb_vdec_v5_detile *job,
++				      unsigned int part)
++{
++	unsigned int bands = DIV_ROUND_UP(job->height, 16);
++	unsigned int band = bands * part / V5R6_DETILE_PARTS;
++	unsigned int end = bands * (part + 1) / V5R6_DETILE_PARTS;
++	u8 *chroma = job->dst + job->stride * job->height;
++
++	for (; band < end; band++) {
++		unsigned int rows = min(job->height - band * 16, 16);
++
++		histb_vdec_v5_detile_band(job, job->src + band * 16 * job->pitch,
++					  job->dst + band * 16 * job->stride,
++					  rows, 4, false);
++		histb_vdec_v5_detile_band(job, job->src + job->uv +
++					  band * 8 * job->pitch,
++					  chroma + band * 8 * job->stride,
++					  rows / 2, 2, job->swap);
++	}
++}
++
++void histb_vdec_v5_detile_work(struct work_struct *work)
++{
++	struct histb_vdec_v5_detile_part *part =
++		container_of(work, struct histb_vdec_v5_detile_part, work);
++
++	histb_vdec_v5_detile_part(&part->dec->detile, part->index);
++}
++
++/* Share the picture between the CPUs. One core is too slow for 1080p60. */
++static void histb_vdec_v5_detile_frame(struct histb_vdec_v5 *dec)
++{
++	unsigned int i;
++
++	for (i = 1; i < V5R6_DETILE_PARTS; i++)
++		queue_work(dec->detile_wq, &dec->detile_parts[i].work);
++	histb_vdec_v5_detile_part(&dec->detile, 0);
++	for (i = 1; i < V5R6_DETILE_PARTS; i++)
++		flush_work(&dec->detile_parts[i].work);
++}
++
+ static bool histb_vdec_v5_detile_dst(struct histb_vdec_v5_ctx *ctx,
+ 				   struct vb2_v4l2_buffer *dst)
+ {
++	struct histb_vdec_v5 *dec = histb_vdec_v5_of_ctx(ctx);
+ 	struct histb_vdec_v5_frame *frame =
+ 		histb_vdec_v5_frame_of(ctx, dst->vb2_buf.index);
+ 	const struct v4l2_pix_format_mplane *pix = histb_vdec_cap_pix(ctx);
+@@ -364,10 +417,27 @@
+ 		if (ret)
+ 			return false;
+ 	}
+-	histb_vdec_v5_detile_frame(frame->va, out, pix->width, pix->height,
+-				 pitch, uv, stride);
++	/* The CPU never writes this memory, so there is nothing to flush. */
++	dma_sync_single_for_cpu(histb_vdec_v5_of_ctx(ctx)->dev, frame->dma,
++				frame->size, DMA_FROM_DEVICE);
++	dec->detile = (struct histb_vdec_v5_detile){
++		.src = frame->va,
++		.dst = out,
++		.width = pix->width,
++		.height = pix->height,
++		.pitch = pitch,
++		.uv = uv,
++		.stride = stride,
++		.swap = pix->pixelformat == V4L2_PIX_FMT_NV12,
++	};
++	histb_vdec_v5_detile_frame(dec);
+ 	if (dbuf)
+ 		dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
++	else if (dst->vb2_buf.vb2_queue->non_coherent_mem)
++		dma_sync_single_for_device(histb_vdec_v5_of_ctx(ctx)->dev,
++					   vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0),
++					   vb2_plane_size(&dst->vb2_buf, 0),
++					   DMA_TO_DEVICE);
+ 
+ 	return true;
+ }
+@@ -551,6 +621,7 @@
+ 
+ static const u32 histb_vdec_v5_cap_formats[] = {
+ 	V4L2_PIX_FMT_NV21,
++	V4L2_PIX_FMT_NV12,
+ };
+ 
+ static struct device *histb_vdec_v5_dma_dev(struct histb_vdec_common *common)
+@@ -662,6 +733,7 @@
+ 	struct histb_vdec_v5 *dec = histb_vdec_v5_of_ctx(ctx);
+ 
+ 	histb_vdec_v5_pmv_free(ctx);
++	kvfree(ctx->bounce);
+ 	if (atomic_dec_and_test(&dec->open_count))
+ 		wake_up_all(&dec->open_wq);
+ }
+@@ -691,9 +763,9 @@
+ 	.chip			= &histb_vdec_v5_chip_mv200h,
+ 	.max_width		= V5R6_MAX_WIDTH,
+ 	.max_height		= V5R6_MAX_HEIGHT,
+-	.max_cap_buffers	= V5R6_MAX_DPB_SLOTS,
+-	.min_queued_buffers	= 4,
++	.max_cap_buffers	= V5R6_MAX_FRAMES,
+ 	.cap_full_einval	= true,
++	.cached_capture		= true,
+ 	.cap_formats		= histb_vdec_v5_cap_formats,
+ 	.num_cap_formats	= ARRAY_SIZE(histb_vdec_v5_cap_formats),
+ 	.dma_dev		= histb_vdec_v5_dma_dev,
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5.h
+@@ -15,6 +15,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/kernel.h>
+ #include <linux/wait.h>
++#include <linux/workqueue.h>
+ #include <linux/videodev2.h>
+ 
+ #include <media/v4l2-ctrls.h>
+@@ -55,7 +56,8 @@
+ /* Reference and motion-history limits this generation offers. */
+ #define V5R6_MAX_DPB_SLOTS		16
+ #define V5R6_MAX_FRAMES			32
+-#define V5R6_MAX_PMV_SLOTS		20
++/* Every reference and the current picture have motion data. */
++#define V5R6_MAX_PMV_SLOTS		(V5R6_MAX_DPB_SLOTS + 1)
+ #define V5R6_MAX_WIDTH			4096
+ #define V5R6_MAX_HEIGHT			2304
+ 
+@@ -150,7 +152,6 @@
+ 	 * reference can be named by the buffer index the engine is given.
+ 	 */
+ 	struct histb_vdec_v5_frame frames[V5R6_MAX_FRAMES];
+-	u8			apc_next;
+ 	u8			pmv_next;
+ 	struct histb_vdec_v5_pmv	pmv;
+ 
+@@ -160,6 +161,10 @@
+ 	unsigned int		mbs;
+ 	unsigned int		slices;
+ 
++	/* Cached copy of the bitstream of the current job. */
++	void			*bounce;
++	size_t			bounce_size;
++
+ 	void			*priv;
+ };
+ 
+@@ -170,32 +175,32 @@
+  * point at one area, which is why they are grouped here rather than one per
+  * message word.
+  */
+-#define V5R6_POOL_BYTES			0x96000	/* GetHalMemSize(): 614400 */
+-#define V5R6_POOL_SED_LEFT_PHY		0x41000	/* also pmv_top and pmv_left */
++#define V5R6_POOL_BYTES			0x600000	/* GetHalMemSize() */
++#define V5R6_POOL_SED_LEFT_PHY		0x41000	/* end of the message slots */
+ #define V5R6_POOL_CABAC_MN_H264		0x41c00
+-#define V5R6_POOL_RCNTOP_PHY		0x42c00	/* also the tile/segment image */
+ #define V5R6_POOL_CABAC_MN_HEVC		0x43000
+-#define V5R6_POOL_DBLKLEFT_PHY		0x43300
+-#define V5R6_POOL_DBLKTOP_PHY		0x49600	/* also sao_left */
+-#define V5R6_POOL_NEIGHBOURS		0x4c000	/* the CPU-side view of all five */
+-#define V5R6_POOL_SAO_TOP_PHY		0x55000	/* also the upstream slot image */
+-#define V5R6_POOL_PPFD			0x55c00
+ 
+ /*
+- * The per-picture tables each get a span of the length this revision's firmware
+- * gives it, so that the history one stage writes cannot land inside the input
+- * of another. They sit past the vendor pool's own map, which the constants
+- * above keep describing.
+- */
+-#define V5R6_TBL_SED_TOP		0x56000
+-#define V5R6_TBL_PMV_TOP		(V5R6_TBL_SED_TOP + 352 * 96)
+-#define V5R6_TBL_RCNT_TOP		(V5R6_TBL_PMV_TOP + 352 * 128)
+-#define V5R6_TBL_DBLK_TOP		(V5R6_TBL_RCNT_TOP + 352 * 128)
+-#define V5R6_TBL_PMV_FRAME		(V5R6_TBL_DBLK_TOP + 352 * 192)
+-#define V5R6_TBL_END			(V5R6_TBL_PMV_FRAME + 25600)
++ * The core keeps the row above in these areas. A small or badly aligned area
++ * makes it lose neighbours. One job runs at a time, so the codecs share them.
++ */
++#define V5R6_TBL_SED_TOP		0x100000
++#define V5R6_TBL_PMV_TOP		0x200000
++#define V5R6_TBL_RCNT_TOP		0x300000
++#define V5R6_TBL_DBLK_TOP		0x400000
++#define V5R6_TBL_ITRANS			0x500000
++
++#define V5R6_HEVC_PMV_TOP		0x100000
++#define V5R6_HEVC_DBLK_LEFT		0x1a0000
++#define V5R6_HEVC_DBLK_TOP		0x240000
++#define V5R6_HEVC_SAO_TOP		0x2e0000
++#define V5R6_HEVC_RCNT_TOP		0x380000
++#define V5R6_HEVC_SED_TOP		0x420000
++#define V5R6_HEVC_SED_LEFT		0x4c0000
++#define V5R6_TBL_END			0x560000
+ 
+ static_assert(V5R6_TBL_END <= V5R6_POOL_BYTES,
+-	      "the per-picture tables do not fit the pool");
++	      "the neighbour areas do not fit in the pool");
+ 
+ /*
+  * Frame geometry the vendor's ArrangeMem programs, for the uncompressed 8-bit
+@@ -219,6 +224,26 @@
+ 	unsigned int	slot_off;	/* the vendor's own pool base alignment */
+ };
+ 
++/* One picture on its way from the tiled surface to the client's buffer. */
++struct histb_vdec_v5_detile {
++	const u8	*src;
++	u8		*dst;
++	unsigned int	width;
++	unsigned int	height;
++	unsigned int	pitch;
++	unsigned int	uv;
++	unsigned int	stride;
++	bool		swap;
++};
++
++#define V5R6_DETILE_PARTS	4
++
++struct histb_vdec_v5_detile_part {
++	struct work_struct	work;
++	struct histb_vdec_v5	*dec;
++	unsigned int		index;
++};
++
+ struct histb_vdec_v5 {
+ 	struct histb_vdec_common common;
+ 	struct device		*dev;
+@@ -229,6 +254,9 @@
+ 
+ 	struct histb_vdec_v5_pool	pool;
+ 	struct mutex		hw_lock;	/* one frame at a time */
++	struct workqueue_struct	*detile_wq;
++	struct histb_vdec_v5_detile detile;
++	struct histb_vdec_v5_detile_part detile_parts[V5R6_DETILE_PARTS];
+ 	spinlock_t		irq_lock;
+ 	struct completion	done;
+ 	u32			int_state;
+@@ -273,6 +301,9 @@
+ 
+ /* hw.c */
+ void histb_vdec_v5_clocks(struct histb_vdec_v5 *dec, bool on);
++unsigned int histb_vdec_v5_slot_get(u8 *map, unsigned int index,
++				    unsigned long *busy, unsigned int slots,
++				    bool fresh);
+ int histb_vdec_v5_pool_alloc(struct histb_vdec_v5 *dec);
+ void histb_vdec_v5_pool_seed(struct histb_vdec_v5 *dec);
+ int histb_vdec_v5_launch(struct histb_vdec_v5 *dec, const struct histb_vdec_v5_job *job);
+@@ -327,7 +358,11 @@
+ unsigned int histb_vdec_v5_frame_size(const struct histb_vdec_v5_ctx *ctx,
+ 				    unsigned int width, unsigned int height);
+ unsigned int histb_vdec_v5_linear_size(unsigned int width, unsigned int height);
++const u8 *histb_vdec_v5_src_copy(struct histb_vdec_v5_ctx *ctx,
++				 struct vb2_buffer *vb);
+ struct histb_vdec_v5_frame *
+ histb_vdec_v5_frame_of(struct histb_vdec_v5_ctx *ctx, unsigned int index);
+ 
++void histb_vdec_v5_detile_work(struct work_struct *work);
++
+ #endif /* HISTB_VDEC_V5_H */
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_h264.c
+@@ -26,6 +26,7 @@
+ #include <media/v4l2-h264.h>
+ #include <media/videobuf2-dma-contig.h>
+ 
++#include "histb_vdec_bits.h"
+ #include "histb_vdec_v5.h"
+ 
+ /* A DPB entry that owns neither a picture-container nor a motion slot. */
+@@ -84,6 +85,9 @@
+ 	void			*rbsp_va;
+ 	dma_addr_t		rbsp_dma;
+ 	size_t			rbsp_size;
++	/* Slice headers, read from the bitstream. */
++	struct v4l2_ctrl_h264_slice_params *hdr;
++	struct v4l2_ctrl_h264_pred_weights *hdr_weights;
+ 	struct histb_vdec_v5_h264_run run;
+ };
+ 
+@@ -101,42 +105,6 @@
+ }
+ 
+ /*
+- * Slot ids of one capture buffer, taken modulo the pool each one wraps over.
+- * The picture-container slot is what the reference tables of every slice name;
+- * the motion-history slot indexes the per-context areas, which the caller has
+- * given this context by the time it is asked for.
+- */
+-static unsigned int histb_vdec_v5_h264_apc_alloc(struct histb_vdec_v5_ctx *ctx,
+-					       unsigned int index)
+-{
+-	struct histb_vdec_v5_h264 *h264 = ctx->priv;
+-	u8 id = h264->apc_map[index];
+-
+-	if (id == 0) {
+-		id = ctx->apc_next % V5R6_MAX_DPB_SLOTS + 1;
+-		ctx->apc_next++;
+-		h264->apc_map[index] = id;
+-	}
+-
+-	return id - 1;
+-}
+-
+-static unsigned int histb_vdec_v5_h264_pmv_alloc(struct histb_vdec_v5_ctx *ctx,
+-					       unsigned int index)
+-{
+-	struct histb_vdec_v5_h264 *h264 = ctx->priv;
+-	u8 id = h264->pmv_map[index];
+-
+-	if (id == 0) {
+-		id = ctx->pmv_next % ctx->pmv.slots + 1;
+-		ctx->pmv_next++;
+-		h264->pmv_map[index] = id;
+-	}
+-
+-	return id - 1;
+-}
+-
+-/*
+  * Bit position of every slice NAL in the OUTPUT plane: nal_unit_type 1 or 5,
+  * the two a message slot can describe, data partitions among them not. A
+  * four-byte start code matches once, because its extra leading zero never forms
+@@ -368,23 +336,24 @@
+ }
+ 
+ /*
+- * Whether any slice needs the prediction weight table: implicit weighted
+- * prediction is a mode the core derives by itself and hands it nothing.
++ * Words 36 to 43: the list 0 index of each picture container, five bits per
++ * field. Temporal direct prediction finds the reference of the collocated
++ * picture with it.
+  */
+-static bool
+-histb_vdec_v5_h264_needs_weights(const struct histb_vdec_v5_h264_run *run)
++static void
++histb_vdec_v5_h264_pack_ref_map(u32 *slot, const struct v4l2_h264_reference *list,
++				unsigned int count, const u8 *dpb2apc)
+ {
+-	unsigned int i;
++	unsigned int i = count;
+ 
+-	for (i = 0; i < run->num_slices; i++) {
+-		const struct v4l2_ctrl_h264_slice_params *slice =
+-			&run->slices[i];
++	/* From the end, because the lowest index has to stay. */
++	while (i--) {
++		unsigned int pos = 2 * dpb2apc[list[i].index];
++		unsigned int shift = 5 * (pos & 3);
+ 
+-		if (V4L2_H264_CTRL_PRED_WEIGHTS_REQUIRED(run->pps, slice))
+-			return true;
++		slot[36 + pos / 4] &= ~(0x3ffu << shift);
++		slot[36 + pos / 4] |= (i | i << 5) << shift;
+ 	}
+-
+-	return false;
+ }
+ 
+ /*
+@@ -580,6 +549,9 @@
+ 		end_bit = run->slice_starts[index + 1];
+ 	end_bit = histb_vdec_v5_h264_trim_nal(run->src_va, end_bit);
+ 	data_bit = histb_vdec_v5_h264_data_bit(run, index);
++	/* The core does not skip cabac_alignment_one_bit. */
++	if (pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE)
++		data_bit = round_up(data_bit, 8);
+ 	if (data_bit >= end_bit) {
+ 		dev_dbg(dec->dev, "slice %u leaves no data bits\n", index);
+ 		return -EINVAL;
+@@ -658,6 +630,7 @@
+ 
+ 	histb_vdec_v5_h264_pack_declist(slot, l0, count0, distinct0, run->dpb2apc,
+ 				      run->dec, false);
++	histb_vdec_v5_h264_pack_ref_map(slot, l0, distinct0, run->dpb2apc);
+ 	histb_vdec_v5_h264_pack_declist(slot, l1, count1, distinct1, run->dpb2apc,
+ 				      run->dec, true);
+ 
+@@ -677,7 +650,8 @@
+ 	}
+ 
+ 	if (weighted) {
+-		const struct v4l2_ctrl_h264_pred_weights *pw = run->weights;
++		const struct v4l2_ctrl_h264_pred_weights *pw =
++			&run->weights[index];
+ 
+ 		histb_vdec_v5_h264_pack_weights(slot, pw, count0, false);
+ 		if (is_b)
+@@ -688,28 +662,6 @@
+ }
+ 
+ /*
+- * Whether this submission discards every stored picture, which is what makes
+- * recycling the slot ids here lose nothing: an IDR starts a new reference chain
+- * and the uAPI hands it with no entry still flagged as a stored picture.
+- */
+-static bool
+-histb_vdec_v5_h264_flush(const struct v4l2_ctrl_h264_decode_params *dec)
+-{
+-	unsigned int i;
+-
+-	if ((dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC) == 0)
+-		return false;
+-
+-	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
+-		if (dec->dpb[i].flags & (V4L2_H264_DPB_ENTRY_FLAG_VALID |
+-					 V4L2_H264_DPB_ENTRY_FLAG_ACTIVE))
+-			return false;
+-	}
+-
+-	return true;
+-}
+-
+-/*
+  * Syntax this core cannot be handed. Each of these leaves a message word with
+  * no value that means what the bitstream says, so the picture is refused rather
+  * than programmed from a guess.
+@@ -760,11 +712,6 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (histb_vdec_v5_h264_needs_weights(run) && run->weights == NULL) {
+-		dev_dbg(dec->dev, "no weight table for this slice\n");
+-		return -EINVAL;
+-	}
+-
+ 	return 0;
+ }
+ 
+@@ -856,8 +803,8 @@
+ 	struct histb_vdec_v5_h264 *h264 = ctx->priv;
+ 	struct histb_vdec_v5_frame *frame;
+ 	struct vb2_queue *cap_q;
+-	unsigned long owned = 0;
+-	unsigned int i;
++	unsigned long owned = 0, pmv_owned = 0;
++	unsigned int i, oldest = 0;
+ 
+ 	if (dst->vb2_buf.index >= V5R6_MAX_FRAMES) {
+ 		dev_dbg(dec->dev, "capture buffer %u beyond the frame table\n",
+@@ -865,17 +812,6 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	/*
+-	 * A fresh chain may reuse every slot, so recycle the ids before any of
+-	 * this picture's own gets handed out.
+-	 */
+-	if (histb_vdec_v5_h264_flush(run->dec)) {
+-		memset(h264->apc_map, 0, sizeof(h264->apc_map));
+-		memset(h264->pmv_map, 0, sizeof(h264->pmv_map));
+-		ctx->apc_next = 0;
+-		ctx->pmv_next = 0;
+-	}
+-
+ 	frame = histb_vdec_v5_frame_of(ctx, dst->vb2_buf.index);
+ 	if (frame == NULL) {
+ 		dev_dbg(dec->dev, "no frame record for buffer %u\n",
+@@ -883,10 +819,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	frame->apc_slot = histb_vdec_v5_h264_apc_alloc(ctx, dst->vb2_buf.index);
+-	frame->pmv_slot = histb_vdec_v5_h264_pmv_alloc(ctx, dst->vb2_buf.index);
+ 	run->frame = frame;
+-	owned = BIT(frame->apc_slot);
+ 
+ 	/*
+ 	 * Until a surface owns a slot it holds this picture's address, which is
+@@ -921,11 +854,14 @@
+ 			return -EINVAL;
+ 		}
+ 
+-		run->dpb2apc[i] = histb_vdec_v5_h264_apc_alloc(ctx, vb->index);
+-		run->dpb2pmv[i] = histb_vdec_v5_h264_pmv_alloc(ctx, vb->index);
++		run->dpb2apc[i] = histb_vdec_v5_slot_get(h264->apc_map, vb->index,
++							 &owned, V5R6_MAX_DPB_SLOTS,
++							 false);
++		run->dpb2pmv[i] = histb_vdec_v5_slot_get(h264->pmv_map, vb->index,
++							 &pmv_owned, ctx->pmv.slots,
++							 false);
+ 		ref->apc_slot = run->dpb2apc[i];
+ 		ref->pmv_slot = run->dpb2pmv[i];
+-		owned |= BIT(run->dpb2apc[i]);
+ 		run->img_addr[run->dpb2apc[i]] =
+ 			histb_vdec_v5_addr_at(ref->dma, V5R6_ADDR_SHIFT);
+ 		run->apc_poc[0][run->dpb2apc[i]] = entry->top_field_order_cnt;
+@@ -933,6 +869,19 @@
+ 			entry->bottom_field_order_cnt;
+ 	}
+ 
++	frame->pmv_slot = histb_vdec_v5_slot_get(h264->pmv_map, dst->vb2_buf.index,
++						 &pmv_owned, ctx->pmv.slots, true);
++	frame->apc_slot = histb_vdec_v5_slot_get(h264->apc_map, dst->vb2_buf.index,
++						 &owned, V5R6_MAX_DPB_SLOTS, true);
++	if (frame->apc_slot == V5R6_MAX_DPB_SLOTS) {
++		/* 16 references: take over from the one that leaves next. */
++		for (i = 1; i < V4L2_H264_NUM_DPB_ENTRIES; i++)
++			if (run->dec->dpb[i].pic_num < run->dec->dpb[oldest].pic_num)
++				oldest = i;
++		frame->apc_slot = run->dpb2apc[oldest];
++		h264->apc_map[dst->vb2_buf.index] = frame->apc_slot + 1;
++	}
++
+ 	/*
+ 	 * A slot no surface owns still has to hold an address the core may
+ 	 * lawfully fetch: a zero word is a real DMA target, so those entries
+@@ -987,12 +936,299 @@
+ 	dst = h264->rbsp_va;
+ 	memcpy(dst, run->src_va, len);
+ 
+-	run->src_va = dst;
+ 	run->src_dma = h264->rbsp_dma;
+ 
+ 	return 0;
+ }
+ 
++/* ------------------------------------------------------ slice headers */
++
++static int histb_vdec_v5_h264_find_ref(const struct histb_vdec_v5_h264_run *run,
++				       bool long_term, s32 num)
++{
++	s32 max = BIT(run->sps->log2_max_frame_num_minus4 + 4);
++	unsigned int i;
++
++	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
++		const struct v4l2_h264_dpb_entry *e = &run->dec->dpb[i];
++		s32 pic_num;
++
++		if ((e->flags & V4L2_H264_DPB_ENTRY_FLAG_ACTIVE) == 0 ||
++		    !!(e->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) !=
++		    long_term)
++			continue;
++		pic_num = long_term ? e->pic_num : e->frame_num;
++		if (!long_term && pic_num > run->dec->frame_num)
++			pic_num -= max;
++		if (pic_num == num)
++			return i;
++	}
++
++	return -1;
++}
++
++/* The final list of one slice: 8.2.4.2 initialisation, then 8.2.4.3. */
++static void
++histb_vdec_v5_h264_parse_list(const struct histb_vdec_v5_h264_run *run,
++			      struct histb_vdec_bits *b,
++			      const struct v4l2_h264_reference *init,
++			      struct v4l2_h264_reference *out,
++			      unsigned int count)
++{
++	struct v4l2_h264_reference list[V4L2_H264_REF_LIST_LEN + 1] = {};
++	s32 max = BIT(run->sps->log2_max_frame_num_minus4 + 4);
++	s32 pred = run->dec->frame_num;
++	unsigned int i, n, pos = 0;
++
++	for (i = 0; i < count && run->num_valid; i++) {
++		list[i].index = init[min(i, run->num_valid - 1)].index;
++		list[i].fields = V4L2_H264_FRAME_REF;
++	}
++
++	if (!histb_vdec_bit(b))
++		goto done;
++
++	while (!b->err) {
++		u32 op = histb_vdec_bits_ue(b);
++		int idx;
++		u32 v;
++
++		if (op == 3)
++			break;
++		v = histb_vdec_bits_ue(b);
++		if (op > 3 || pos >= count) {
++			b->err = true;
++			break;
++		}
++		if (op == 2) {
++			idx = histb_vdec_v5_h264_find_ref(run, true, v);
++		} else {
++			if (v >= max) {
++				b->err = true;
++				break;
++			}
++			pred += op ? (s32)v + 1 : -((s32)v + 1);
++			if (pred < 0)
++				pred += max;
++			else if (pred >= max)
++				pred -= max;
++			idx = histb_vdec_v5_h264_find_ref(run, false,
++					pred > run->dec->frame_num ?
++					pred - max : pred);
++		}
++		/* A lost picture has no entry to move. */
++		if (idx < 0)
++			continue;
++
++		memmove(&list[pos + 1], &list[pos],
++			(count - pos) * sizeof(list[0]));
++		list[pos].index = idx;
++		list[pos].fields = V4L2_H264_FRAME_REF;
++		pos++;
++		for (i = pos, n = pos; i <= count; i++)
++			if (list[i].index != idx || !list[i].fields)
++				list[n++] = list[i];
++	}
++
++done:
++	memcpy(out, list, count * sizeof(list[0]));
++}
++
++static void
++histb_vdec_v5_h264_parse_weights(struct histb_vdec_bits *b,
++				 struct v4l2_ctrl_h264_pred_weights *pw,
++				 const unsigned int *count)
++{
++	unsigned int l, i, c;
++
++	pw->luma_log2_weight_denom = histb_vdec_bits_ue(b);
++	pw->chroma_log2_weight_denom = histb_vdec_bits_ue(b);
++	if (pw->luma_log2_weight_denom > 7 || pw->chroma_log2_weight_denom > 7) {
++		b->err = true;
++		return;
++	}
++
++	for (l = 0; l < 2; l++) {
++		struct v4l2_h264_weight_factors *f = &pw->weight_factors[l];
++
++		for (i = 0; i < count[l]; i++) {
++			f->luma_weight[i] = BIT(pw->luma_log2_weight_denom);
++			f->luma_offset[i] = 0;
++			if (histb_vdec_bit(b)) {
++				f->luma_weight[i] = histb_vdec_bits_se(b);
++				f->luma_offset[i] = histb_vdec_bits_se(b);
++			}
++			for (c = 0; c < 2; c++) {
++				f->chroma_weight[i][c] =
++					BIT(pw->chroma_log2_weight_denom);
++				f->chroma_offset[i][c] = 0;
++			}
++			if (!histb_vdec_bit(b))
++				continue;
++			for (c = 0; c < 2; c++) {
++				f->chroma_weight[i][c] = histb_vdec_bits_se(b);
++				f->chroma_offset[i][c] = histb_vdec_bits_se(b);
++			}
++		}
++	}
++}
++
++/* slice_header() of 7.3.3, for the frame pictures this path accepts. */
++static int
++histb_vdec_v5_h264_parse_slice(const struct histb_vdec_v5_h264_run *run,
++			       const u8 *nal, u32 size,
++			       struct v4l2_ctrl_h264_slice_params *sl,
++			       struct v4l2_ctrl_h264_pred_weights *pw)
++{
++	const struct v4l2_ctrl_h264_sps *sps = run->sps;
++	const struct v4l2_ctrl_h264_pps *pps = run->pps;
++	bool poc_present = pps->flags &
++		V4L2_H264_PPS_FLAG_BOTTOM_FIELD_PIC_ORDER_IN_FRAME_PRESENT;
++	unsigned int count[2] = {};
++	struct histb_vdec_bits b;
++	unsigned int type, ref_idc;
++	bool idr, is_b;
++
++	memset(sl, 0, sizeof(*sl));
++	histb_vdec_bits_init(&b, nal, size);
++
++	histb_vdec_bits_skip(&b, 1);
++	ref_idc = histb_vdec_bits_get(&b, 2);
++	idr = histb_vdec_bits_get(&b, 5) == 5;
++
++	sl->first_mb_in_slice = histb_vdec_bits_ue(&b);
++	type = histb_vdec_bits_ue(&b);
++	if (type > 9 || sl->first_mb_in_slice >= run->mbs)
++		return -EINVAL;
++	type %= 5;
++	sl->slice_type = type;
++	is_b = type == V4L2_H264_SLICE_TYPE_B;
++
++	histb_vdec_bits_ue(&b);		/* pic_parameter_set_id */
++	histb_vdec_bits_skip(&b, sps->log2_max_frame_num_minus4 + 4);
++	if ((sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY) == 0 &&
++	    histb_vdec_bit(&b))
++		return -EINVAL;
++	if (idr)
++		histb_vdec_bits_ue(&b);	/* idr_pic_id */
++	if (sps->pic_order_cnt_type == 0) {
++		histb_vdec_bits_skip(&b,
++				     sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
++		if (poc_present)
++			histb_vdec_bits_se(&b);
++	} else if (sps->pic_order_cnt_type == 1 &&
++		   !(sps->flags &
++		     V4L2_H264_SPS_FLAG_DELTA_PIC_ORDER_ALWAYS_ZERO)) {
++		histb_vdec_bits_se(&b);
++		if (poc_present)
++			histb_vdec_bits_se(&b);
++	}
++
++	if (is_b && histb_vdec_bit(&b))
++		sl->flags |= V4L2_H264_SLICE_FLAG_DIRECT_SPATIAL_MV_PRED;
++
++	if (type != V4L2_H264_SLICE_TYPE_I && type != V4L2_H264_SLICE_TYPE_SI) {
++		count[0] = pps->num_ref_idx_l0_default_active_minus1 + 1;
++		if (is_b)
++			count[1] = pps->num_ref_idx_l1_default_active_minus1 + 1;
++		if (histb_vdec_bit(&b)) {
++			count[0] = histb_vdec_bits_ue(&b) + 1;
++			if (is_b)
++				count[1] = histb_vdec_bits_ue(&b) + 1;
++		}
++		if (b.err || count[0] > V4L2_H264_REF_LIST_LEN ||
++		    count[1] > V4L2_H264_REF_LIST_LEN)
++			return -EINVAL;
++		sl->num_ref_idx_l0_active_minus1 = count[0] - 1;
++		histb_vdec_v5_h264_parse_list(run, &b,
++					      is_b ? run->reflist_b0 :
++						     run->reflist_p,
++					      sl->ref_pic_list0, count[0]);
++		if (is_b) {
++			sl->num_ref_idx_l1_active_minus1 = count[1] - 1;
++			histb_vdec_v5_h264_parse_list(run, &b, run->reflist_b1,
++						      sl->ref_pic_list1,
++						      count[1]);
++		}
++	}
++
++	if (V4L2_H264_CTRL_PRED_WEIGHTS_REQUIRED(pps, sl))
++		histb_vdec_v5_h264_parse_weights(&b, pw, count);
++
++	if (ref_idc && idr) {
++		histb_vdec_bits_skip(&b, 2);
++	} else if (ref_idc && histb_vdec_bit(&b)) {
++		while (!b.err) {
++			u32 op = histb_vdec_bits_ue(&b);
++
++			if (op == 0)
++				break;
++			if (op != 5)
++				histb_vdec_bits_ue(&b);
++			if (op == 3)
++				histb_vdec_bits_ue(&b);
++		}
++	}
++
++	if ((pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) && count[0])
++		sl->cabac_init_idc = histb_vdec_bits_ue(&b);
++	sl->slice_qp_delta = histb_vdec_bits_se(&b);
++	if (type == V4L2_H264_SLICE_TYPE_SP || type == V4L2_H264_SLICE_TYPE_SI) {
++		if (type == V4L2_H264_SLICE_TYPE_SP && histb_vdec_bit(&b))
++			sl->flags |= V4L2_H264_SLICE_FLAG_SP_FOR_SWITCH;
++		sl->slice_qs_delta = histb_vdec_bits_se(&b);
++	}
++	if (pps->flags & V4L2_H264_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT) {
++		sl->disable_deblocking_filter_idc = histb_vdec_bits_ue(&b);
++		if (sl->disable_deblocking_filter_idc != 1) {
++			sl->slice_alpha_c0_offset_div2 = histb_vdec_bits_se(&b);
++			sl->slice_beta_offset_div2 = histb_vdec_bits_se(&b);
++		}
++	}
++	sl->header_bit_size = b.count;
++
++	return b.err ? -EINVAL : 0;
++}
++
++/* Fill the slice array from the @num NAL units located in slice_starts. */
++static int histb_vdec_v5_h264_parse_slices(struct histb_vdec_v5 *dec,
++					   struct histb_vdec_v5_h264 *h264,
++					   unsigned int num)
++{
++	struct histb_vdec_v5_h264_run *run = &h264->run;
++	unsigned int i;
++	int ret;
++
++	if (h264->hdr == NULL)
++		h264->hdr = kvcalloc(V5R6_MAX_SLICES, sizeof(*h264->hdr),
++				     GFP_KERNEL);
++	if (h264->hdr_weights == NULL)
++		h264->hdr_weights = kvcalloc(V5R6_MAX_SLICES,
++					     sizeof(*h264->hdr_weights),
++					     GFP_KERNEL);
++	if (h264->hdr == NULL || h264->hdr_weights == NULL)
++		return -ENOMEM;
++
++	for (i = 0; i < num; i++) {
++		u32 start = run->slice_starts[i] / 8;
++
++		ret = histb_vdec_v5_h264_parse_slice(run, run->src_va + start,
++						     run->payload_bits / 8 - start,
++						     &h264->hdr[i],
++						     &h264->hdr_weights[i]);
++		if (ret) {
++			dev_dbg(dec->dev, "slice %u has a bad header\n", i);
++			return ret;
++		}
++	}
++
++	run->slices = h264->hdr;
++	run->weights = h264->hdr_weights;
++	run->num_slices = num;
++
++	return 0;
++}
++
+ static int histb_vdec_v5_h264_run(struct histb_vdec_v5_ctx *ctx,
+ 			       struct vb2_v4l2_buffer *src,
+ 			       struct vb2_v4l2_buffer *dst)
+@@ -1024,8 +1260,7 @@
+ 	/*
+ 	 * The driver core has applied the request to the control handler before
+ 	 * scheduling this job, so p_cur carries this frame's values. One OUTPUT
+-	 * buffer carries the whole access unit, so the slice array is what says
+-	 * how many slice slots the chain needs.
++	 * buffer carries the whole access unit.
+ 	 */
+ 	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_H264_SPS);
+ 	run->sps = ctrl != NULL ? ctrl->p_cur.p_h264_sps : NULL;
+@@ -1035,38 +1270,21 @@
+ 			      V4L2_CID_STATELESS_H264_DECODE_PARAMS);
+ 	run->dec = ctrl != NULL ? ctrl->p_cur.p_h264_decode_params : NULL;
+ 	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+-			      V4L2_CID_STATELESS_H264_PRED_WEIGHTS);
+-	run->weights = ctrl != NULL ? ctrl->p_cur.p_h264_pred_weights : NULL;
+-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+ 			      V4L2_CID_STATELESS_H264_SCALING_MATRIX);
+ 	run->scaling = ctrl != NULL ? ctrl->p_cur.p_h264_scaling_matrix : NULL;
+ 	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+-			      V4L2_CID_STATELESS_H264_SLICE_PARAMS);
+-	run->slices = ctrl != NULL ? ctrl->p_cur.p_h264_slice_params : NULL;
+-	n_slices = ctrl != NULL ? ctrl->new_elems : 0;
+-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+ 			      V4L2_CID_STATELESS_H264_START_CODE);
+ 	start_code = ctrl != NULL ? ctrl->cur.val :
+ 		V4L2_STATELESS_H264_START_CODE_ANNEX_B;
+ 
+ 	/*
+-	 * Every word of the picture message comes from these controls: the
+-	 * frame-level state has no other source, and the slice chain is built
+-	 * from the slice array, so a missing or empty one leaves words that
+-	 * nothing can write.
++	 * The frame-level state has no other source than these controls. The
++	 * slice headers come from the bitstream.
+ 	 */
+-	if (run->sps == NULL || run->pps == NULL || run->dec == NULL ||
+-	    run->slices == NULL || n_slices == 0) {
++	if (run->sps == NULL || run->pps == NULL || run->dec == NULL) {
+ 		dev_dbg(dec->dev, "no controls for this access unit\n");
+ 		return -EINVAL;
+ 	}
+-	if (n_slices > V5R6_MAX_SLICES) {
+-		dev_dbg(dec->dev, "%u slices exceed the %u a chain holds\n",
+-			n_slices, V5R6_MAX_SLICES);
+-		return -EINVAL;
+-	}
+-	run->num_slices = n_slices;
+-
+ 	bytes = vb2_get_plane_payload(&src->vb2_buf, 0);
+ 	if (bytes <= src->vb2_buf.planes[0].data_offset) {
+ 		dev_dbg(dec->dev, "submission carries no bitstream\n");
+@@ -1080,9 +1298,7 @@
+ 	if (dst_frame == NULL)
+ 		return -EINVAL;
+ 	run->dst_dma = dst_frame->dma;
+-	run->src_va = vb2_plane_vaddr(&src->vb2_buf, 0);
+-	if (run->src_va != NULL)
+-		run->src_va += src->vb2_buf.planes[0].data_offset;
++	run->src_va = histb_vdec_v5_src_copy(ctx, &src->vb2_buf);
+ 
+ 	ret = histb_vdec_v5_h264_copy_import(dec, h264, src, run);
+ 	if (ret)
+@@ -1161,34 +1377,30 @@
+ 					run->payload_bits / 8,
+ 					run->slice_starts,
+ 					ARRAY_SIZE(run->slice_starts));
+-		/*
+-		 * The scan has to find exactly one NAL per declared slice: each
+-		 * declared slice gets one slot, addressed by the start found
+-		 * here, so a different count would mean programming spans the
+-		 * control does not describe.
+-		 */
+-		if (found != n_slices) {
+-			dev_dbg(dec->dev, "%u slice NALs for %u declared\n",
+-				found, n_slices);
++		if (found == 0 || found > V5R6_MAX_SLICES) {
++			dev_dbg(dec->dev, "%u slices are not in 1..%u\n",
++				found, V5R6_MAX_SLICES);
+ 			return -EINVAL;
+ 		}
++		n_slices = found;
+ 	} else {
+-		/*
+-		 * Without start codes nothing in the buffer separates one slice
+-		 * from the next, so a single-slice submission is the only
+-		 * layout that can be consumed. The NAL header bits belong to
+-		 * the offset either way: a segment is computed from the first
+-		 * data bit.
+-		 */
+-		if (n_slices != 1) {
+-			dev_dbg(dec->dev,
+-				"no start codes to separate %u slices\n",
+-				n_slices);
++		/* Nothing separates slices here, so there is only one. */
++		if (run->src_va == NULL)
+ 			return -EINVAL;
+-		}
++		n_slices = 1;
+ 		run->slice_starts[0] = 0;
+ 	}
+ 
++	v4l2_h264_init_reflist_builder(&builder, run->dec, run->sps,
++				       run->dec->dpb);
++	run->num_valid = builder.num_valid;
++	v4l2_h264_build_p_ref_list(&builder, run->reflist_p);
++	v4l2_h264_build_b_ref_lists(&builder, run->reflist_b0, run->reflist_b1);
++
++	ret = histb_vdec_v5_h264_parse_slices(dec, h264, n_slices);
++	if (ret)
++		return ret;
++
+ 	ret = histb_vdec_v5_h264_unpack(dec, ctx, run);
+ 	if (ret)
+ 		return ret;
+@@ -1197,12 +1409,6 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	v4l2_h264_init_reflist_builder(&builder, run->dec, run->sps,
+-				       run->dec->dpb);
+-	run->num_valid = builder.num_valid;
+-	v4l2_h264_build_p_ref_list(&builder, run->reflist_p);
+-	v4l2_h264_build_b_ref_lists(&builder, run->reflist_b0, run->reflist_b1);
+-
+ 	/*
+ 	 * The stream base is the granule the first slice's data starts in, so
+ 	 * every segment is a distance from there.
+@@ -1225,12 +1431,6 @@
+ 	memset(histb_vdec_v5_slot(dec, V5R6_SLOT_SLICE + n_slices), 0,
+ 	       V5R6_SLOT_BYTES);
+ 
+-	/*
+-	 * The neighbour-history areas the core reads back are consumed by a
+-	 * launch, so they have to be seeded again every time it is given one.
+-	 */
+-	histb_vdec_v5_pool_seed(dec);
+-
+ 	job.cfg0 = ((run->mbs - 1) & V5R6_CFG0_MBAMT) |
+ 		   V5R6_CFG0_COEFIDX_DETECT | V5R6_CFG0_LD_QMATRIX;
+ 	/*
+@@ -1310,10 +1510,10 @@
+ 	if (h264->rbsp_va != NULL)
+ 		dma_free_coherent(dec->dev, h264->rbsp_size, h264->rbsp_va,
+ 				  h264->rbsp_dma);
++	kvfree(h264->hdr);
++	kvfree(h264->hdr_weights);
+ 	kfree(h264);
+ 	ctx->priv = NULL;
+-	ctx->apc_next = 0;
+-	ctx->pmv_next = 0;
+ }
+ 
+ static const struct v4l2_ctrl_config histb_vdec_v5_h264_ctrls[] = {
+@@ -1327,25 +1527,9 @@
+ 		.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,
+ 	},
+ 	{
+-		.id = V4L2_CID_STATELESS_H264_PRED_WEIGHTS,
+-	},
+-	{
+ 		.id = V4L2_CID_STATELESS_H264_DECODE_PARAMS,
+ 	},
+ 	{
+-		.id = V4L2_CID_STATELESS_H264_SLICE_PARAMS,
+-		/*
+-		 * v4l2_ctrl_new_custom() only preserves cfg->flags when the
+-		 * config carries an explicit name: otherwise it runs
+-		 * v4l2_ctrl_fill(), which zeroes the flags and would drop the
+-		 * dynamic-array property.
+-		 */
+-		.name = "H264 Slice Parameters",
+-		.type = V4L2_CTRL_TYPE_H264_SLICE_PARAMS,
+-		.dims = { 8 },
+-		.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+-	},
+-	{
+ 		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
+ 		.min = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
+ 		.max = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
+@@ -1359,12 +1543,9 @@
+ 	},
+ };
+ 
+-/* A request without these can not be built into a picture message. */
++/* The other controls keep their value from one request to the next. */
+ static const u32 histb_vdec_v5_h264_req_ctrls[] = {
+-	V4L2_CID_STATELESS_H264_SPS,
+-	V4L2_CID_STATELESS_H264_PPS,
+ 	V4L2_CID_STATELESS_H264_DECODE_PARAMS,
+-	V4L2_CID_STATELESS_H264_SLICE_PARAMS,
+ };
+ 
+ /* A surface the capture queue dropped no longer holds slots of either kind.
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hevc.c
+@@ -19,6 +19,7 @@
+ 
+ #include <media/videobuf2-dma-contig.h>
+ 
++#include "histb_vdec_bits.h"
+ #include "histb_vdec_v5.h"
+ 
+ /* One HEVC message slot is 320 words; the report, picture and slices follow. */
+@@ -74,7 +75,7 @@
+ 	u32		img_addr[V5R6_MAX_DPB_SLOTS];
+ 	s32		dpb_poc[V5R6_MAX_DPB_SLOTS];
+ 	dma_addr_t	stream_dma;
+-	struct histb_vdec_v5_hevc_stream streams[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
++	struct histb_vdec_v5_hevc_stream streams[V5R6_HEVC_MAX_SLICES];
+ 	struct histb_vdec_v5_hevc_tiles tiles;
+ };
+ 
+@@ -93,6 +94,8 @@
+ 	void			*tile_va;
+ 	dma_addr_t		tile_dma;
+ 	struct histb_vdec_v5_hevc_nal nal[V5R6_HEVC_MAX_SLICES + 64];
++	/* Slice headers, read from the bitstream. */
++	struct v4l2_ctrl_hevc_slice_params *hdr;
+ 	struct histb_vdec_v5_hevc_run run;
+ };
+ 
+@@ -118,36 +121,6 @@
+ 	return ctx->pmv.dma + (dma_addr_t)slot * ctx->pmv.slot_bytes;
+ }
+ 
+-static unsigned int histb_vdec_v5_hevc_apc_alloc(struct histb_vdec_v5_ctx *ctx,
+-					       unsigned int index)
+-{
+-	struct histb_vdec_v5_hevc *hevc = ctx->priv;
+-	u8 id = hevc->apc_map[index];
+-
+-	if (id == 0) {
+-		id = ctx->apc_next % V5R6_MAX_DPB_SLOTS + 1;
+-		ctx->apc_next++;
+-		hevc->apc_map[index] = id;
+-	}
+-
+-	return id - 1;
+-}
+-
+-static unsigned int histb_vdec_v5_hevc_pmv_alloc(struct histb_vdec_v5_ctx *ctx,
+-					       unsigned int index)
+-{
+-	struct histb_vdec_v5_hevc *hevc = ctx->priv;
+-	u8 id = hevc->pmv_map[index];
+-
+-	if (id == 0) {
+-		id = ctx->pmv_next % ctx->pmv.slots + 1;
+-		ctx->pmv_next++;
+-		hevc->pmv_map[index] = id;
+-	}
+-
+-	return id - 1;
+-}
+-
+ static bool
+ histb_vdec_v5_hevc_long_term_ok(const struct v4l2_ctrl_hevc_decode_params *dec,
+ 			      unsigned int index)
+@@ -627,7 +600,8 @@
+ 	const struct v4l2_ctrl_hevc_decode_params *decp = run->dec;
+ 	struct vb2_queue *cap_q;
+ 	struct histb_vdec_v5_frame *frame;
+-	unsigned long owned = 0;
++	struct histb_vdec_v5_hevc *hevc = ctx->priv;
++	unsigned long owned = 0, pmv_owned = 0;
+ 	unsigned int i;
+ 
+ 	frame = histb_vdec_v5_frame_of(ctx, dst->vb2_buf.index);
+@@ -636,10 +610,7 @@
+ 			dst->vb2_buf.index);
+ 		return -EINVAL;
+ 	}
+-	frame->apc_slot = histb_vdec_v5_hevc_apc_alloc(ctx, dst->vb2_buf.index);
+-	frame->pmv_slot = histb_vdec_v5_hevc_pmv_alloc(ctx, dst->vb2_buf.index);
+ 	run->frame = frame;
+-	owned = BIT(frame->apc_slot);
+ 
+ 	for (i = 0; i < V5R6_MAX_DPB_SLOTS; i++) {
+ 		run->img_addr[i] = histb_vdec_v5_addr_at(frame->dma,
+@@ -667,16 +638,28 @@
+ 			return -EINVAL;
+ 		}
+ 
+-		run->dpb2apc[i] = histb_vdec_v5_hevc_apc_alloc(ctx, vb->index);
+-		run->dpb2pmv[i] = histb_vdec_v5_hevc_pmv_alloc(ctx, vb->index);
++		run->dpb2apc[i] = histb_vdec_v5_slot_get(hevc->apc_map, vb->index,
++							 &owned, V5R6_MAX_DPB_SLOTS,
++							 false);
++		run->dpb2pmv[i] = histb_vdec_v5_slot_get(hevc->pmv_map, vb->index,
++							 &pmv_owned, ctx->pmv.slots,
++							 false);
+ 		ref->apc_slot = run->dpb2apc[i];
+ 		ref->pmv_slot = run->dpb2pmv[i];
+-		owned |= BIT(run->dpb2apc[i]);
+ 		run->img_addr[run->dpb2apc[i]] =
+ 			histb_vdec_v5_addr_at(ref->dma, V5R6_ADDR_SHIFT);
+ 		run->dpb_poc[run->dpb2apc[i]] = entry->pic_order_cnt_val;
+ 	}
+ 
++	frame->pmv_slot = histb_vdec_v5_slot_get(hevc->pmv_map, dst->vb2_buf.index,
++						 &pmv_owned, ctx->pmv.slots, true);
++	frame->apc_slot = histb_vdec_v5_slot_get(hevc->apc_map, dst->vb2_buf.index,
++						 &owned, V5R6_MAX_DPB_SLOTS, true);
++	if (frame->apc_slot == V5R6_MAX_DPB_SLOTS) {
++		dev_dbg(dec->dev, "no slot left for the picture\n");
++		return -EINVAL;
++	}
++
+ 	/*
+ 	 * A slot no surface owns still has to hold an address the core may
+ 	 * lawfully fetch; a zero word is a real DMA target, so those repeat the
+@@ -748,19 +731,12 @@
+ 		 ((sps->bit_depth_chroma_minus8 + 8) << 4) |
+ 		 (sps->bit_depth_luma_minus8 + 8);
+ 
+-	/*
+-	 * The neighbour-history areas. This generation's own map puts the
+-	 * motion-history top and left, the reconstructed-top image and the tile
+-	 * map in named pool areas, several of which share a span at different
+-	 * times; the ones a picture writes at once are kept apart by the
+-	 * per-picture table block, as the H.264 path does.
+-	 */
+-	pic[4] = 0;
+-	pic[5] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_TBL_PMV_TOP);
++	pic[4] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_SED_TOP);
++	pic[5] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_PMV_TOP);
+ 	pic[6] = histb_vdec_v5_addr_at(
+ 		histb_vdec_v5_hevc_pmv_dma(ctx, run->frame->pmv_slot),
+ 		V5R6_ADDR_SHIFT);
+-	pic[7] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_TBL_RCNT_TOP);
++	pic[7] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_RCNT_TOP);
+ 
+ 	for (i = 0; i < V5R6_MAX_DPB_SLOTS; i++)
+ 		pic[8 + i] = run->img_addr[i];
+@@ -769,14 +745,14 @@
+ 	for (i = 0; i < V5R6_MAX_DPB_SLOTS; i++)
+ 		pic[26 + i] = (u32)run->dpb_poc[i];
+ 
+-	pic[43] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_POOL_SED_LEFT_PHY);
++	pic[43] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_SED_LEFT);
+ 	pic[54] = sps->pic_height_in_luma_samples << 16 |
+ 		  sps->pic_width_in_luma_samples;
+ 	pic[55] = histb_vdec_v5_addr_at(hevc->tile_dma, V5R6_ADDR_SHIFT);
+-	pic[56] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_POOL_DBLKTOP_PHY);
+-	pic[57] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_POOL_DBLKLEFT_PHY);
+-	pic[58] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_POOL_SAO_TOP_PHY);
+-	pic[59] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_POOL_DBLKTOP_PHY);
++	pic[56] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_DBLK_TOP);
++	pic[57] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_DBLK_LEFT);
++	pic[58] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_SAO_TOP);
++	pic[59] = histb_vdec_v5_hevc_pool_addr(dec, V5R6_HEVC_DBLK_TOP);
+ 
+ 	pic[60] = ((pps->flags &
+ 		    V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED) ?
+@@ -998,6 +974,365 @@
+ 	return 0;
+ }
+ 
++/* ------------------------------------------------------ slice headers */
++
++static void
++histb_vdec_v5_hevc_parse_weights(struct histb_vdec_bits *b,
++				 struct v4l2_hevc_pred_weight_table *w,
++				 const unsigned int *count)
++{
++	unsigned int l, i, c, chroma_denom;
++
++	w->luma_log2_weight_denom = histb_vdec_bits_ue(b);
++	w->delta_chroma_log2_weight_denom = histb_vdec_bits_se(b);
++	chroma_denom = w->luma_log2_weight_denom +
++		       w->delta_chroma_log2_weight_denom;
++	if (w->luma_log2_weight_denom > 7 || chroma_denom > 7) {
++		b->err = true;
++		return;
++	}
++
++	for (l = 0; l < 2; l++) {
++		s8 *luma_w = l ? w->delta_luma_weight_l1 :
++				 w->delta_luma_weight_l0;
++		s8 *luma_o = l ? w->luma_offset_l1 : w->luma_offset_l0;
++		s8 (*chroma_w)[2] = l ? w->delta_chroma_weight_l1 :
++					w->delta_chroma_weight_l0;
++		s8 (*chroma_o)[2] = l ? w->chroma_offset_l1 :
++					w->chroma_offset_l0;
++		u32 luma, chroma;
++
++		if (!count[l])
++			break;
++		/* The first entry is the most significant bit. */
++		luma = histb_vdec_bits_get(b, count[l]);
++		chroma = histb_vdec_bits_get(b, count[l]);
++		for (i = 0; i < count[l]; i++) {
++			u32 bit = BIT(count[l] - 1 - i);
++
++			if (luma & bit) {
++				luma_w[i] = histb_vdec_bits_se(b);
++				luma_o[i] = histb_vdec_bits_se(b);
++			}
++			for (c = 0; c < 2 && (chroma & bit); c++) {
++				s32 weight, delta;
++
++				chroma_w[i][c] = histb_vdec_bits_se(b);
++				delta = histb_vdec_bits_se(b);
++				weight = BIT(chroma_denom) + chroma_w[i][c];
++				chroma_o[i][c] = clamp(128 + delta -
++					((128 * weight) >> (int)chroma_denom),
++					-128, 127);
++			}
++		}
++	}
++}
++
++/* Reference lists of 8.3.4, as indices into the DPB of the request. */
++static int
++histb_vdec_v5_hevc_parse_lists(const struct histb_vdec_v5_hevc_run *run,
++			       struct histb_vdec_bits *b,
++			       struct v4l2_ctrl_hevc_slice_params *sl,
++			       const unsigned int *count)
++{
++	const struct v4l2_ctrl_hevc_decode_params *decp = run->dec;
++	const u8 *set[3] = { decp->poc_st_curr_before,
++			     decp->poc_st_curr_after, decp->poc_lt_curr };
++	unsigned int num[3] = { decp->num_poc_st_curr_before,
++				decp->num_poc_st_curr_after,
++				decp->num_poc_lt_curr };
++	unsigned int total = num[0] + num[1] + num[2];
++	unsigned int l, i, s, n;
++
++	if (!total || total > V4L2_HEVC_DPB_ENTRIES_NUM_MAX)
++		return -EINVAL;
++
++	for (l = 0; l < 2 && count[l]; l++) {
++		u8 *out = l ? sl->ref_idx_l1 : sl->ref_idx_l0;
++		u8 list[V4L2_HEVC_DPB_ENTRIES_NUM_MAX];
++		bool modified = false;
++
++		/* List 1 takes the pictures after this one first. */
++		for (s = 0, n = 0; s < 3; s++) {
++			unsigned int from = s < 2 ? s ^ l : s;
++
++			for (i = 0; i < num[from]; i++)
++				list[n++] = set[from][i];
++		}
++
++		if ((run->pps->flags &
++		     V4L2_HEVC_PPS_FLAG_LISTS_MODIFICATION_PRESENT) && total > 1)
++			modified = histb_vdec_bit(b);
++		for (i = 0; i < count[l]; i++) {
++			unsigned int pos = i % total;
++
++			if (modified)
++				pos = histb_vdec_bits_get(b,
++						histb_vdec_bits_len(total));
++			if (pos >= total)
++				return -EINVAL;
++			out[i] = list[pos];
++		}
++	}
++
++	return 0;
++}
++
++/* slice_segment_header() of 7.3.6.1. @prev is the segment before this one. */
++static int
++histb_vdec_v5_hevc_parse_slice(const struct histb_vdec_v5_hevc_run *run,
++			       const u8 *nal, u32 size,
++			       struct v4l2_ctrl_hevc_slice_params *sl,
++			       const struct v4l2_ctrl_hevc_slice_params *prev)
++{
++	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
++	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
++	unsigned int count[2] = {};
++	struct histb_vdec_bits b;
++	bool dependent = false, first, p, bi, disabled;
++	unsigned int type;
++	u32 addr = 0;
++	int ret;
++
++	histb_vdec_bits_init(&b, nal, size);
++	histb_vdec_bits_skip(&b, 1);
++	type = histb_vdec_bits_get(&b, 6);
++	histb_vdec_bits_skip(&b, 9);
++
++	first = histb_vdec_bit(&b);
++	if (type >= 16 && type <= 23)
++		histb_vdec_bits_skip(&b, 1);
++	histb_vdec_bits_ue(&b);		/* slice_pic_parameter_set_id */
++	if (!first) {
++		if (pps->flags & V4L2_HEVC_PPS_FLAG_DEPENDENT_SLICE_SEGMENT_ENABLED)
++			dependent = histb_vdec_bit(&b);
++		addr = histb_vdec_bits_get(&b, histb_vdec_bits_len(run->ctbs));
++	}
++
++	if (dependent) {
++		if (prev == NULL)
++			return -EINVAL;
++		*sl = *prev;
++		sl->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_DEPENDENT_SLICE_SEGMENT;
++		sl->slice_segment_addr = addr;
++		goto tail;
++	}
++
++	memset(sl, 0, sizeof(*sl));
++	sl->nal_unit_type = type;
++	sl->slice_segment_addr = addr;
++	histb_vdec_bits_skip(&b, pps->num_extra_slice_header_bits);
++	sl->slice_type = min(histb_vdec_bits_ue(&b), 3u);
++	if (sl->slice_type > V4L2_HEVC_SLICE_TYPE_I)
++		return -EINVAL;
++	p = sl->slice_type == V4L2_HEVC_SLICE_TYPE_P;
++	bi = sl->slice_type == V4L2_HEVC_SLICE_TYPE_B;
++	if (pps->flags & V4L2_HEVC_PPS_FLAG_OUTPUT_FLAG_PRESENT)
++		histb_vdec_bits_skip(&b, 1);
++
++	if (type != 19 && type != 20) {
++		histb_vdec_bits_skip(&b,
++				     sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
++		if (!histb_vdec_bit(&b))
++			histb_vdec_bits_skip(&b,
++					run->dec->short_term_ref_pic_set_size);
++		else
++			histb_vdec_bits_skip(&b, histb_vdec_bits_len(
++					sps->num_short_term_ref_pic_sets));
++		if (sps->flags & V4L2_HEVC_SPS_FLAG_LONG_TERM_REF_PICS_PRESENT) {
++			unsigned int in_sps = 0, num, i;
++
++			if (sps->num_long_term_ref_pics_sps)
++				in_sps = histb_vdec_bits_ue(&b);
++			num = in_sps + histb_vdec_bits_ue(&b);
++			for (i = 0; i < num && !b.err; i++) {
++				if (i < in_sps)
++					histb_vdec_bits_skip(&b,
++						histb_vdec_bits_len(
++						sps->num_long_term_ref_pics_sps));
++				else
++					histb_vdec_bits_skip(&b,
++						sps->log2_max_pic_order_cnt_lsb_minus4 + 5);
++				if (histb_vdec_bit(&b))
++					histb_vdec_bits_ue(&b);
++			}
++		}
++		if ((sps->flags & V4L2_HEVC_SPS_FLAG_SPS_TEMPORAL_MVP_ENABLED) &&
++		    histb_vdec_bit(&b))
++			sl->flags |=
++			V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED;
++	}
++
++	if (sps->flags & V4L2_HEVC_SPS_FLAG_SAMPLE_ADAPTIVE_OFFSET) {
++		if (histb_vdec_bit(&b))
++			sl->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA;
++		if (histb_vdec_bit(&b))
++			sl->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA;
++	}
++
++	if (p || bi) {
++		bool from_l0 = true;
++
++		count[0] = pps->num_ref_idx_l0_default_active_minus1 + 1;
++		if (bi)
++			count[1] = pps->num_ref_idx_l1_default_active_minus1 + 1;
++		if (histb_vdec_bit(&b)) {
++			count[0] = histb_vdec_bits_ue(&b) + 1;
++			if (bi)
++				count[1] = histb_vdec_bits_ue(&b) + 1;
++		}
++		if (b.err || count[0] > V4L2_HEVC_DPB_ENTRIES_NUM_MAX ||
++		    count[1] > V4L2_HEVC_DPB_ENTRIES_NUM_MAX)
++			return -EINVAL;
++		sl->num_ref_idx_l0_active_minus1 = count[0] - 1;
++		if (bi)
++			sl->num_ref_idx_l1_active_minus1 = count[1] - 1;
++
++		ret = histb_vdec_v5_hevc_parse_lists(run, &b, sl, count);
++		if (ret)
++			return ret;
++
++		if (bi && histb_vdec_bit(&b))
++			sl->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_MVD_L1_ZERO;
++		if ((pps->flags & V4L2_HEVC_PPS_FLAG_CABAC_INIT_PRESENT) &&
++		    histb_vdec_bit(&b))
++			sl->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_CABAC_INIT;
++		if (sl->flags &
++		    V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_TEMPORAL_MVP_ENABLED) {
++			if (bi)
++				from_l0 = histb_vdec_bit(&b);
++			if (count[from_l0 ? 0 : 1] > 1)
++				sl->collocated_ref_idx = histb_vdec_bits_ue(&b);
++		}
++		if (from_l0)
++			sl->flags |=
++				V4L2_HEVC_SLICE_PARAMS_FLAG_COLLOCATED_FROM_L0;
++		if ((p && (pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_PRED)) ||
++		    (bi && (pps->flags & V4L2_HEVC_PPS_FLAG_WEIGHTED_BIPRED)))
++			histb_vdec_v5_hevc_parse_weights(&b,
++							 &sl->pred_weight_table,
++							 count);
++		sl->five_minus_max_num_merge_cand = histb_vdec_bits_ue(&b);
++		if (sl->five_minus_max_num_merge_cand > 4)
++			return -EINVAL;
++	}
++
++	sl->slice_qp_delta = histb_vdec_bits_se(&b);
++	if (pps->flags &
++	    V4L2_HEVC_PPS_FLAG_PPS_SLICE_CHROMA_QP_OFFSETS_PRESENT) {
++		sl->slice_cb_qp_offset = histb_vdec_bits_se(&b);
++		sl->slice_cr_qp_offset = histb_vdec_bits_se(&b);
++	}
++
++	disabled = pps->flags & V4L2_HEVC_PPS_FLAG_PPS_DISABLE_DEBLOCKING_FILTER;
++	sl->slice_beta_offset_div2 = pps->pps_beta_offset_div2;
++	sl->slice_tc_offset_div2 = pps->pps_tc_offset_div2;
++	if ((pps->flags & V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED) &&
++	    histb_vdec_bit(&b)) {
++		disabled = histb_vdec_bit(&b);
++		if (!disabled) {
++			sl->slice_beta_offset_div2 = histb_vdec_bits_se(&b);
++			sl->slice_tc_offset_div2 = histb_vdec_bits_se(&b);
++		}
++	}
++	if (disabled)
++		sl->flags |=
++		V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED;
++
++	if (pps->flags & V4L2_HEVC_PPS_FLAG_PPS_LOOP_FILTER_ACROSS_SLICES_ENABLED) {
++		bool across = true;
++
++		if (!disabled || (sl->flags &
++		    (V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA |
++		     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_CHROMA)))
++			across = histb_vdec_bit(&b);
++		if (across)
++			sl->flags |=
++	V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED;
++	}
++
++tail:
++	if (pps->flags & (V4L2_HEVC_PPS_FLAG_TILES_ENABLED |
++			  V4L2_HEVC_PPS_FLAG_ENTROPY_CODING_SYNC_ENABLED)) {
++		u32 num = histb_vdec_bits_ue(&b);
++
++		if (num > run->ctbs)
++			return -EINVAL;
++		sl->num_entry_point_offsets = num;
++		if (num) {
++			u32 len = histb_vdec_bits_ue(&b) + 1;
++
++			if (len > 32)
++				return -EINVAL;
++			histb_vdec_bits_skip(&b, num * len);
++		}
++	}
++	if (pps->flags &
++	    V4L2_HEVC_PPS_FLAG_SLICE_SEGMENT_HEADER_EXTENSION_PRESENT) {
++		u32 len = histb_vdec_bits_ue(&b);
++
++		if (len > 256)
++			return -EINVAL;
++		histb_vdec_bits_skip(&b, len * 8);
++	}
++	/* byte_alignment() is a one bit, then zeros up to the byte. */
++	sl->data_byte_offset = b.count / 8 + 1;
++	sl->bit_size = size * 8;
++
++	return b.err ? -EINVAL : 0;
++}
++
++/* Fill the slice array from the bitstream. */
++static int histb_vdec_v5_hevc_parse_slices(struct histb_vdec_v5 *dec,
++					   struct histb_vdec_v5_hevc *hevc,
++					   const u8 *src, u32 payload,
++					   bool annexb)
++{
++	struct histb_vdec_v5_hevc_run *run = &hevc->run;
++	unsigned int num = 0;
++	u32 pos = 0;
++	int ret;
++
++	if (hevc->hdr == NULL)
++		hevc->hdr = kvcalloc(V5R6_HEVC_MAX_SLICES, sizeof(*hevc->hdr),
++				     GFP_KERNEL);
++	if (hevc->hdr == NULL)
++		return -ENOMEM;
++
++	while (pos + 4 < payload) {
++		if (annexb) {
++			if (src[pos] || src[pos + 1] || src[pos + 2] != 1) {
++				pos++;
++				continue;
++			}
++			pos += 3;
++			if (((src[pos] >> 1) & 0x3f) > 31)
++				continue;
++		}
++		if (num >= V5R6_HEVC_MAX_SLICES)
++			return -EINVAL;
++		ret = histb_vdec_v5_hevc_parse_slice(run, src + pos,
++						     payload - pos,
++						     &hevc->hdr[num],
++						     num ? &hevc->hdr[num - 1] :
++							   NULL);
++		if (ret) {
++			dev_dbg(dec->dev, "slice %u has a bad header\n", num);
++			return ret;
++		}
++		num++;
++		if (!annexb)
++			break;
++	}
++	if (!num)
++		return -EINVAL;
++
++	run->slices = hevc->hdr;
++	run->num_slices = num;
++
++	return 0;
++}
++
+ /* ------------------------------------------------------------- job */
+ 
+ static int histb_vdec_v5_hevc_run(struct histb_vdec_v5_ctx *ctx,
+@@ -1048,39 +1383,25 @@
+ 			      V4L2_CID_STATELESS_HEVC_SCALING_MATRIX);
+ 	run->scaling = ctrl != NULL ? ctrl->p_cur.p : NULL;
+ 	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+-			      V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
+-	run->slices = ctrl != NULL ? ctrl->p_cur.p_hevc_slice_params : NULL;
+-	n_slices = ctrl != NULL ? ctrl->new_elems : 0;
+-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
+ 			      V4L2_CID_STATELESS_HEVC_START_CODE);
+ 	start_code = ctrl != NULL ? ctrl->cur.val :
+ 		V4L2_STATELESS_HEVC_START_CODE_ANNEX_B;
+ 
+-	if (run->sps == NULL || run->pps == NULL || run->dec == NULL ||
+-	    run->slices == NULL || !n_slices) {
++	if (run->sps == NULL || run->pps == NULL || run->dec == NULL) {
+ 		dev_dbg(dec->dev, "no controls for this access unit\n");
+ 		return -EINVAL;
+ 	}
+-	if (n_slices > V5R6_HEVC_MAX_SLICES ||
+-	    n_slices > ARRAY_SIZE(run->streams)) {
+-		dev_dbg(dec->dev, "%u slices exceed the %u a chain holds\n",
+-			n_slices, V5R6_HEVC_MAX_SLICES);
+-		return -EINVAL;
+-	}
+-	run->num_slices = n_slices;
+-
+ 	bytes = vb2_get_plane_payload(&src->vb2_buf, 0);
+ 	if (bytes <= src->vb2_buf.planes[0].data_offset) {
+ 		dev_dbg(dec->dev, "submission carries no bitstream\n");
+ 		return -EINVAL;
+ 	}
+ 	bytes -= src->vb2_buf.planes[0].data_offset;
+-	src_va = vb2_plane_vaddr(&src->vb2_buf, 0);
++	src_va = histb_vdec_v5_src_copy(ctx, &src->vb2_buf);
+ 	if (src_va == NULL) {
+ 		dev_dbg(dec->dev, "OUTPUT queue has no mapping\n");
+ 		return -EINVAL;
+ 	}
+-	src_va += src->vb2_buf.planes[0].data_offset;
+ 
+ 	dst_frame = histb_vdec_v5_frame_of(ctx, dst->vb2_buf.index);
+ 	if (dst_frame == NULL)
+@@ -1090,6 +1411,17 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = histb_vdec_v5_hevc_parse_slices(dec, hevc, src_va, bytes,
++			start_code == V4L2_STATELESS_HEVC_START_CODE_ANNEX_B);
++	if (ret)
++		return ret;
++	n_slices = run->num_slices;
++
++	/* Now check what the slices refer to. */
++	ret = histb_vdec_v5_hevc_check_syntax(dec, run);
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * The coded picture has to stay inside the grid the capture format was
+ 	 * agreed for: the engine writes the coded picture and the motion
+@@ -1142,11 +1474,6 @@
+ 		memset(histb_vdec_v5_hevc_slot(dec, V5R6_HEVC_SLICE_SLOT + i), 0,
+ 		       V5R6_HEVC_SLOT_BYTES);
+ 
+-	/*
+-	 * The neighbour areas and the CABAC initialisation image are consumed
+-	 * by a launch, so they are seeded again for every one.
+-	 */
+-	histb_vdec_v5_pool_seed(dec);
+ 	histb_vdec_v5_hevc_tile_info(hevc, run);
+ 
+ 	pic = histb_vdec_v5_hevc_slot(dec, V5R6_HEVC_PIC_SLOT);
+@@ -1246,10 +1573,9 @@
+ 	if (hevc->tile_va != NULL)
+ 		dma_free_coherent(dec->dev, V5R6_HEVC_TILE_INFO_BYTES,
+ 				  hevc->tile_va, hevc->tile_dma);
++	kvfree(hevc->hdr);
+ 	kfree(hevc);
+ 	ctx->priv = NULL;
+-	ctx->apc_next = 0;
+-	ctx->pmv_next = 0;
+ }
+ 
+ static void histb_vdec_v5_hevc_buf_release(struct histb_vdec_v5_ctx *ctx,
+@@ -1290,13 +1616,6 @@
+ 		.id = V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
+ 	},
+ 	{
+-		.id = V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+-		.name = "HEVC Slice Parameters",
+-		.type = V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS,
+-		.dims = { 16 },
+-		.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,
+-	},
+-	{
+ 		.id = V4L2_CID_STATELESS_HEVC_DECODE_MODE,
+ 		.min = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED,
+ 		.max = V4L2_STATELESS_HEVC_DECODE_MODE_FRAME_BASED,
+@@ -1310,11 +1629,9 @@
+ 	},
+ };
+ 
++/* The other controls keep their value from one request to the next. */
+ static const u32 histb_vdec_v5_hevc_req_ctrls[] = {
+-	V4L2_CID_STATELESS_HEVC_SPS,
+-	V4L2_CID_STATELESS_HEVC_PPS,
+ 	V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
+-	V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
+ };
+ 
+ const histb_vdec_v5_fmt_desc histb_vdec_v5_hevc_fmt = {
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_hw.c
+@@ -46,19 +46,11 @@
+ 	return 0;
+ }
+ 
+-/*
+- * Fill the tables a launch is told to read. The neighbour, deblocking and
+- * motion areas start empty, because the core takes the samples and the
+- * coefficient counts of the macroblocks above and left of the picture from
+- * them, and the CABAC initialisation image goes in at the address the picture
+- * message carries.
+- */
++/* The constant tables that the picture messages point at. */
+ void histb_vdec_v5_pool_seed(struct histb_vdec_v5 *dec)
+ {
+ 	struct histb_vdec_v5_pool *pool = &dec->pool;
+ 
+-	memset(pool->va + V5R6_POOL_SED_LEFT_PHY, 0,
+-	       V5R6_TBL_END - V5R6_POOL_SED_LEFT_PHY);
+ 	memcpy(pool->va + V5R6_POOL_CABAC_MN_H264, histb_vdec_v5_cabac_mn,
+ 	       sizeof(histb_vdec_v5_cabac_mn));
+ 	memcpy(pool->va + V5R6_POOL_CABAC_MN_HEVC, histb_vdec_v5_cabac_mn_hevc,
+@@ -252,7 +244,7 @@
+ 	struct histb_vdec_v5_pmv *pmv = &ctx->pmv;
+ 	size_t bytes;
+ 
+-	if (pmv->va && pmv->slots == V5R6_MAX_DPB_SLOTS &&
++	if (pmv->va && pmv->slots == V5R6_MAX_PMV_SLOTS &&
+ 	    pmv->slot_bytes >= ((mbs * V5R6_PMV_PER_MB + V5R6_PMV_ROUND) &
+ 				  ~127U))
+ 		return 0;
+@@ -261,7 +253,7 @@
+ 
+ 	pmv->dev = dec->dev;
+ 	pmv->slot_bytes = (mbs * V5R6_PMV_PER_MB + V5R6_PMV_ROUND) & ~127U;
+-	pmv->slots = V5R6_MAX_DPB_SLOTS;
++	pmv->slots = V5R6_MAX_PMV_SLOTS;
+ 	bytes = pmv->slot_bytes * pmv->slots;
+ 
+ 	pmv->va = dma_alloc_coherent(dec->dev, bytes, &pmv->dma, GFP_KERNEL);
+@@ -273,6 +265,28 @@
+ 	return 0;
+ }
+ 
++/*
++ * Slot of one capture buffer. A picture keeps its slot while it is a reference;
++ * a new picture (@fresh) takes one that no reference holds. @map stores the
++ * slot plus one. Returns @slots when all of them are busy.
++ */
++unsigned int histb_vdec_v5_slot_get(u8 *map, unsigned int index,
++				    unsigned long *busy, unsigned int slots,
++				    bool fresh)
++{
++	unsigned int slot = map[index] - 1;
++
++	if (fresh || !map[index] || (*busy & BIT(slot))) {
++		slot = find_first_zero_bit(busy, slots);
++		if (slot >= slots)
++			return slots;
++		map[index] = slot + 1;
++	}
++	*busy |= BIT(slot);
++
++	return slot;
++}
++
+ void histb_vdec_v5_pmv_free(struct histb_vdec_v5_ctx *ctx)
+ {
+ 	struct histb_vdec_v5_pmv *pmv = &ctx->pmv;
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg2.c
+@@ -373,8 +373,6 @@
+ 	struct histb_vdec_v5_frame *frame;
+ 	struct vb2_buffer *vb;
+ 
+-	if (!ts)
+-		return -ENOENT;
+ 	vb = vb2_find_buffer(cap_q, ts);
+ 	if (vb == NULL || vb->index >= V5R6_MAX_FRAMES)
+ 		return -ENOENT;
+@@ -464,7 +462,7 @@
+ 	 * read, and what the sniffers walk, is the payload behind that start.
+ 	 */
+ 	bytesused -= src->vb2_buf.planes[0].data_offset;
+-	src_va = histb_vdec_src_va(&src->vb2_buf);
++	src_va = histb_vdec_v5_src_copy(ctx, &src->vb2_buf);
+ 	if (src_va == NULL) {
+ 		dev_dbg(dec->dev, "OUTPUT queue has no mapping\n");
+ 		return -EINVAL;
+@@ -608,10 +606,9 @@
+ 	{ .id = V4L2_CID_STATELESS_MPEG2_QUANTISATION },
+ };
+ 
++/* The other controls keep their value from one request to the next. */
+ static const u32 histb_vdec_v5_mpeg2_req_ctrls[] = {
+-	V4L2_CID_STATELESS_MPEG2_SEQUENCE,
+ 	V4L2_CID_STATELESS_MPEG2_PICTURE,
+-	V4L2_CID_STATELESS_MPEG2_QUANTISATION,
+ };
+ 
+ const histb_vdec_v5_fmt_desc histb_vdec_v5_mpeg2_fmt = {
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_mpeg4.c
+@@ -40,13 +40,6 @@
+ #define V5R6_MPEG4_CFG0			0x42400000u
+ #define V5R6_MPEG4_CFG1			0x0001c002u
+ 
+-/* The inverse-transform scratch gets the tail of the pool, which the vendor
+- * pool map leaves free at exactly this size.
+- */
+-#define V5R6_MPEG4_ITRANS_OFF		V5R6_TBL_END
+-#define V5R6_MPEG4_ITRANS_BYTES		(V5R6_POOL_BYTES - V5R6_TBL_END)
+-static_assert(V5R6_MPEG4_ITRANS_BYTES >= 45056,
+-	      "the MPEG-4 inverse-transform scratch does not fit");
+ #define HISTB_MPEG4_SLC_BYTES		32
+ #define HISTB_MPEG4_MAX_SLICES		511
+ 
+@@ -1688,26 +1681,18 @@
+ 	struct histb_vdec_mpeg4_vol	vol;
+ 	/* [0] is the most recently decoded anchor, [1] the one before it. */
+ 	struct histb_vdec_mpeg4_ref	anchor[2];
+-	u8				pmv_map[V5R6_MAX_FRAMES];
+ 	unsigned int			time_base;
+ 	unsigned int			last_time_base;
+ 	unsigned int			last_non_b_time;
+ 	unsigned int			pp_time;
+ };
+ 
+-static unsigned int histb_vdec_v5_mpeg4_pmv_alloc(struct histb_vdec_v5_ctx *ctx,
+-						unsigned int index)
++/* Only the two last anchors are needed again, so the slots go round. */
++static unsigned int histb_vdec_v5_mpeg4_pmv_alloc(struct histb_vdec_v5_ctx *ctx)
+ {
+-	struct histb_vdec_v5_mpeg4 *m4 = ctx->priv;
+-	u8 id = m4->pmv_map[index];
+-
+-	if (id == 0) {
+-		id = ctx->pmv_next % ctx->pmv.slots + 1;
+-		ctx->pmv_next++;
+-		m4->pmv_map[index] = id;
+-	}
++	ctx->pmv_next = ctx->pmv_next % ctx->pmv.slots + 1;
+ 
+-	return id;
++	return ctx->pmv_next;
+ }
+ 
+ static dma_addr_t histb_vdec_v5_mpeg4_pmv_dma(const struct histb_vdec_v5_ctx *ctx,
+@@ -1789,7 +1774,7 @@
+ 	 * that start: parse the same bytes it is given.
+ 	 */
+ 	bytesused -= src->vb2_buf.planes[0].data_offset;
+-	buf = histb_vdec_src_va(&src->vb2_buf);
++	buf = histb_vdec_v5_src_copy(ctx, &src->vb2_buf);
+ 	if (buf == NULL) {
+ 		dev_dbg(dec->dev, "OUTPUT queue has no mapping\n");
+ 		return -EINVAL;
+@@ -1865,7 +1850,7 @@
+ 	src_dma = histb_vdec_src_dma(&src->vb2_buf);
+ 	dst_dma = dst_frame->dma;
+ 
+-	cur_id = histb_vdec_v5_mpeg4_pmv_alloc(ctx, dst->vb2_buf.index);
++	cur_id = histb_vdec_v5_mpeg4_pmv_alloc(ctx);
+ 	cur_pmv = histb_vdec_v5_mpeg4_pmv_dma(ctx, cur_id);
+ 
+ 	fwd = bwd = dst_dma;
+@@ -1954,7 +1939,7 @@
+ 	w[14] = bwd & ~15u;
+ 	w[15] = cur_pmv & ~15u;
+ 	w[16] = bwd_pmv & ~15u;
+-	w[17] = (dec->pool.dma + V5R6_MPEG4_ITRANS_OFF) & ~15u;
++	w[17] = (dec->pool.dma + V5R6_TBL_ITRANS) & ~15u;
+ 	w[18] = (dec->pool.dma + V5R6_TBL_PMV_TOP) & ~15u;
+ 	histb_vdec_mpeg4_pack_qmatrix(w, m4->vol.intra_matrix,
+ 				      m4->vol.inter_matrix);
+@@ -2034,25 +2019,12 @@
+ 	histb_vdec_v5_pmv_free(ctx);
+ 	kfree(m4);
+ 	ctx->priv = NULL;
+-	ctx->apc_next = 0;
+ 	ctx->pmv_next = 0;
+ }
+ 
+-static void histb_vdec_v5_mpeg4_buf_release(struct histb_vdec_v5_ctx *ctx,
+-					  unsigned int index)
+-{
+-	struct histb_vdec_v5_mpeg4 *m4 = ctx->priv;
+-
+-	if (m4 == NULL || index >= V5R6_MAX_FRAMES)
+-		return;
+-
+-	m4->pmv_map[index] = 0;
+-}
+-
+ static const struct histb_vdec_v5_codec_ops histb_vdec_v5_mpeg4_ops = {
+ 	.run		= histb_vdec_v5_mpeg4_run,
+ 	.stop		= histb_vdec_v5_mpeg4_stop,
+-	.buf_release	= histb_vdec_v5_mpeg4_buf_release,
+ };
+ 
+ static unsigned int histb_vdec_v5_mpeg4_stride(unsigned int width)
+diff --git a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_drv.c b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_drv.c
+--- a/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_drv.c
++++ b/drivers/media/platform/hisilicon/histb-vdec/histb_vdec_v5_drv.c
+@@ -111,6 +111,7 @@
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct histb_vdec_v5 *dec;
++	unsigned int i;
+ 	int ret;
+ 
+ 	dec = devm_kzalloc_obj(dev, *dec);
+@@ -150,6 +151,16 @@
+ 	init_completion(&dec->done);
+ 	init_waitqueue_head(&dec->open_wq);
+ 	INIT_DELAYED_WORK(&dec->common.watchdog, histb_vdec_v5_watchdog);
++
++	dec->detile_wq = devm_alloc_workqueue(dec->dev, "histb-vdec-detile",
++					      WQ_UNBOUND | WQ_HIGHPRI, 0);
++	if (!dec->detile_wq)
++		return -ENOMEM;
++	for (i = 0; i < V5R6_DETILE_PARTS; i++) {
++		dec->detile_parts[i].dec = dec;
++		dec->detile_parts[i].index = i;
++		INIT_WORK(&dec->detile_parts[i].work, histb_vdec_v5_detile_work);
++	}
+ 
+ 	ret = histb_vdec_v5_pool_alloc(dec);
+ 	if (ret)

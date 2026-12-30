@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * TV box with PCB M8291, HiSilicon Hi3798MV300H. Sold as China Mobile CM201-2.
+ *
+ * The Hi3798MV300H uses the Hi3798MV200 SoC description.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/thermal/thermal.h>
+
+#include "hi3798mv200.dtsi"
+
+/ {
+	model = "M8291 Hi3798MV300H";
+	compatible = "cmcc,m8291", "hisilicon,hi3798mv200";
+
+	aliases {
+		serial0 = &uart0;
+		mmc0 = &emmc;
+		mmc1 = &sd1;
+		ethernet0 = &femac;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x40000000>;
+	};
+
+	reserved-memory {
+		/* The boot chain loads BL31 here. See extensions/histb-boot.sh. */
+		/delete-node/ sml@c00000;
+
+		bl31@2001000 {
+			reg = <0x0 0x02001000 0x0 0x14000>;
+			no-map;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		/* Stock property ro.ledgpio = 40 */
+		led-0 {
+			gpios = <&gpio5 0 GPIO_ACTIVE_HIGH>;
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			linux,default-trigger = "mmc0";
+		};
+
+		/* Stock property ro.powergpio = 42 */
+		led-1 {
+			gpios = <&gpio5 2 GPIO_ACTIVE_HIGH>;
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			default-state = "on";
+		};
+	};
+
+	/* Not verified. The stock bootloader drives this line low. */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <200>;
+	};
+
+	thermal-zones {
+		soc-thermal {
+			polling-delay = <1000>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&tsensor>;
+
+			trips {
+				soc_alert: soc-alert {
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				soc-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_alert>;
+					cooling-device = <&{/cpus/cpu@0} THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
+	sound {
+		compatible = "hisilicon,hi3798mv200-aiao-card";
+		model = "m8291";
+
+		playback {
+			cpu {
+				sound-dai = <&aiao 0>;
+			};
+
+			codec {
+				sound-dai = <&hdmi>;
+			};
+		};
+
+		/* AV jack */
+		dac-playback {
+			cpu {
+				sound-dai = <&aiao 2>;
+			};
+
+			codec {
+				sound-dai = <&adac>;
+			};
+		};
+	};
+};
+
+&{/cpus/cpu@0} {
+	#cooling-cells = <2>;
+};
+
+&{/soc@f0000000} {
+	tsensor: tsensor@8a23000 {
+		compatible = "hisilicon,hi3798mv200-tsensor";
+		reg = <0x8a23000 0x1000>;
+		#thermal-sensor-cells = <0>;
+	};
+};
+
+/*
+ * The CPU voltage is fixed at 1.045 V. The stock limit is 1.2 GHz.
+ * The CPU PLL uses steps of 6 MHz.
+ * 1.35 GHz is off by default. The box becomes too hot at full load.
+ */
+&cpu_opp_table {
+	/delete-node/ opp-24000000;
+	/delete-node/ opp-200000000;
+	/delete-node/ opp-400000000;
+	/delete-node/ opp-800000000;
+	opp-900000000 {
+		opp-hz = /bits/ 64 <900000000>;
+	};
+	opp-1350000000 {
+		turbo-mode;
+	};
+	/delete-node/ opp-1600000000;
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/* RTL8822CS Bluetooth. The stock bootloader sets the pins. */
+&uart2 {
+	status = "okay";
+
+	bluetooth {
+		compatible = "realtek,rtl8822cs-bt";
+		enable-gpios = <&gpio4 2 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&emmc {
+	fifo-depth = <256>;
+	clock-frequency = <50000000>;
+	max-frequency = <100000000>;
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	non-removable;
+	no-sd;
+	no-sdio;
+	status = "okay";
+};
+
+/* RTL8822CS Wi-Fi */
+&sd1 {
+	fifo-depth = <256>;
+	clock-frequency = <50000000>;
+	max-frequency = <50000000>;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	non-removable;
+	no-mmc;
+	no-sd;
+	status = "okay";
+};
+
+&gpio4 {
+	status = "okay";
+};
+
+&gpio5 {
+	status = "okay";
+};
+
+&femac {
+	status = "okay";
+};
+
+&ir {
+	hisilicon,power-syscon = <&sysctrl>;
+	status = "okay";
+};
+
+&perictrl {
+	status = "okay";
+
+	adac: audio-codec@110 {
+		compatible = "hisilicon,hi3798mv300-adac";
+		reg = <0x110 0x8>, <0x160 0x10>;
+		clocks = <&crg HI3798MV200_ADAC_CLK>;
+		resets = <&crg 0x114 4>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+&usb2_phy1 {
+	compatible = "hisilicon,hi3798mv300h-usb2-phy";
+	resets = <&crg 0xbc 4>, <&crg 0xbc 15>;
+	status = "okay";
+};
+
+&usb2_phy2 {
+	compatible = "hisilicon,hi3798mv300h-usb2-phy";
+	resets = <&crg 0xbc 6>, <&crg 0xbc 16>;
+	status = "okay";
+};
+
+/* The stock bootloader starts three USB 2.0 ports. */
+&ehci {
+	resets = <&crg 0xb8 12>, <&crg 0xb8 13>, <&crg 0xb8 14>,
+		 <&crg 0xb8 15>, <&crg 0xb8 16>, <&crg 0xb8 17>;
+	phys = <&usb2_phy1_port0>, <&usb2_phy1_port1>, <&usb2_phy2_port0>;
+	status = "okay";
+};
+
+&ohci {
+	clocks = <&crg HI3798MV200_USB2_BUS_CLK>,
+		 <&crg HI3798MV200_USB2_12M_CLK>,
+		 <&crg HI3798MV200_USB2_48M_CLK>,
+		 <&crg HI3798MV200_USB2_OTG_UTMI_CLK>;
+	phys = <&usb2_phy1_port0>, <&usb2_phy1_port1>, <&usb2_phy2_port0>;
+	status = "okay";
+};
+
+&wdg0 {
+	timeout-sec = <30>;
+	status = "okay";
+};
+
+&gpu {
+	status = "okay";
+};
+
+&crg {
+	compatible = "hisilicon,hi3798mv300-crg", "hisilicon,hi3798mv200-crg",
+		     "syscon", "simple-mfd";
+};
+
+&vdp {
+	compatible = "hisilicon,hi3798mv300-vdp", "hisilicon,hi3798mv200-vdp";
+	status = "okay";
+};
+
+&hdmi {
+	compatible = "hisilicon,hi3798mv300-hdmi", "hisilicon,hi3798mv200-hdmi";
+	status = "okay";
+};
+
+&aiao {
+	compatible = "hisilicon,hi3798mv300-aiao-i2s";
+	status = "okay";
+};
+
+&vdec {
+	status = "okay";
+};
+
+&venc {
+	status = "okay";
+};
+
+&vpss {
+	status = "okay";
+};

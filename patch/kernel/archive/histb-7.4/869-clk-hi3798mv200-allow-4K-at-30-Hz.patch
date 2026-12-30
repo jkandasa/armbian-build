@@ -1,0 +1,80 @@
+Subject: [PATCH] clk: hi3798mv200: allow 4K at 30 Hz on the Hi3798MV300
+
+The pixel clock now goes up to 340 MHz. The limit was 200 MHz.
+The screen can now use 3840x2160 at 30 Hz and 2560x1440 at 60 Hz.
+---
+diff --git a/drivers/clk/hisilicon/crg-hi3798mv200.c b/drivers/clk/hisilicon/crg-hi3798mv200.c
+--- a/drivers/clk/hisilicon/crg-hi3798mv200.c
++++ b/drivers/clk/hisilicon/crg-hi3798mv200.c
+@@ -646,6 +646,7 @@
+ #define  CRG54_CLK_DIV_4		1
+ #define CRG211				0x34c
+ #define  CRG211_VDP_CLK_DIV		GENMASK(28, 24)
++#define  CRG211_VDP_CLK_DIV_2		1
+ #define  CRG211_VDP_CLK_DIV_4		3
+ #define  HD_PIX_VCO_MIN			800000000
+ #define  HD_PIX_VCO_MAX			2400000000
+@@ -699,14 +700,20 @@
+ /*
+  * On the Hi3798MV300 the divider in CRG211 is also in the pixel clock path:
+  * pixel clock = FPLL / (vdp_clk_div + 1) / 2 / channel divider. The bootloader
+- * changes vdp_clk_div with its video mode, so this driver sets it to 3.
++ * changes vdp_clk_div with its video mode, so this driver always sets it.
+  *
+  * The HDMI PHY takes its reference from the same FPLL. Its divider table needs
+- * the FPLL output at 8, 16 or 32 times the pixel clock.
++ * the FPLL output at 4 times the pixel clock above 200 MHz. Below that it needs
++ * 8, 16 or 32 times the pixel clock.
+  */
+-static unsigned int hi3798mv200_hd_pix_prediv(bool is_mv300)
++static u32 hi3798mv200_hd_pix_vdp_div(unsigned long rate)
+ {
+-	return is_mv300 ? 2 * (CRG211_VDP_CLK_DIV_4 + 1) : 4;
++	return rate > 200000000 ? CRG211_VDP_CLK_DIV_2 : CRG211_VDP_CLK_DIV_4;
++}
++
++static unsigned int hi3798mv200_hd_pix_prediv(bool is_mv300, unsigned long rate)
++{
++	return is_mv300 ? 2 * (hi3798mv200_hd_pix_vdp_div(rate) + 1) : 4;
+ }
+ 
+ static unsigned long hi3798mv200_hd_pix_div_value(u32 field)
+@@ -734,7 +741,7 @@
+ 
+ 	for (i = 0; i < ARRAY_SIZE(hi3798mv200_hd_pix_postdivs); i++) {
+ 		unsigned int postdiv = hi3798mv200_hd_pix_postdivs[i];
+-		u64 vco = (u64)rate * hi3798mv200_hd_pix_prediv(is_mv300) *
++		u64 vco = (u64)rate * hi3798mv200_hd_pix_prediv(is_mv300, rate) *
+ 			  div * postdiv;
+ 		unsigned long postdiv1 = 0, postdiv2 = 0;
+ 
+@@ -809,8 +816,8 @@
+ 	if (!rate || !ref)
+ 		return -EINVAL;
+ 
+-	/* The divider table of the Hi3798MV300 ends at 200 MHz here. */
+-	if (is_mv300 && rate > 200000000)
++	/* HDMI needs scrambling above 340 MHz. The HDMI driver has no support. */
++	if (is_mv300 && rate > 340000000)
+ 		return -EINVAL;
+ 
+ 	if (!hi3798mv200_hd_pix_try(rate, ref, is_mv300, cfg))
+@@ -839,7 +846,7 @@
+ {
+ 	struct hi3798mv200_hd_pix_clock *clk = to_hi3798mv200_hd_pix_clock(hw);
+ 	unsigned long postdiv1, postdiv2, refdiv;
+-	unsigned int prediv = hi3798mv200_hd_pix_prediv(clk->is_mv300);
++	unsigned int prediv = 4;
+ 	u32 pll10 = readl_relaxed(clk->pll10);
+ 	u32 pll11 = readl_relaxed(clk->pll11);
+ 	u64 num, den;
+@@ -902,7 +909,8 @@
+ 		writel_relaxed((readl_relaxed(clk->crg211) &
+ 				~CRG211_VDP_CLK_DIV) |
+ 			       FIELD_PREP(CRG211_VDP_CLK_DIV,
+-					  CRG211_VDP_CLK_DIV_4), clk->crg211);
++					  hi3798mv200_hd_pix_vdp_div(cfg->rate)),
++			       clk->crg211);
+ 
+ 	writel_relaxed((readl_relaxed(clk->crg54) &
+ 			~(CRG54_VO_HD_CLK_SEL | CRG54_VO_HD_CLK_DIV)) |
