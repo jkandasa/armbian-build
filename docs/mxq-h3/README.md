@@ -26,6 +26,48 @@ Many boxes use the name MXQ.
 These boxes use different SoCs.
 Use the PCB name `Q44` to identify this board.
 
+## Overview
+
+| Part                    | Value                                      |
+| ----------------------- | ------------------------------------------ |
+| SoC                     | Allwinner H3                               |
+| CPU                     | 4x Cortex-A7, 32-bit, 480 MHz to 1.008 GHz |
+| GPU                     | Mali-400 MP2                               |
+| RAM                     | 1 GiB DDR3L, 624 MHz                       |
+| Storage                 | 8 GB eMMC, 7.28 GiB usable, 8 bits, DDR52  |
+| SD card                 | One slot, 4 bits                           |
+| Ethernet                | 100 Mbit/s, internal PHY                   |
+| Wi-Fi                   | iComm SV6256P, 2.4 and 5 GHz, SDIO         |
+| PMIC                    | None                                       |
+| Video and sound outputs | HDMI, AV jack                              |
+| Other                   | USB host, IR receiver, two LEDs            |
+| Kernel                  | `current` 6.18, `edge` 7.3                 |
+
+See [soc.md](soc.md) for the details.
+
+## MAC address
+
+| Action                           | Ethernet   | Wi-Fi      |
+| -------------------------------- | ---------- | ---------- |
+| Kernel upgrade                   | No change  | No change  |
+| Move from SD card to eMMC        | No change  | No change  |
+| New installation of this image   | No change  | No change  |
+| Change to or from a different OS | Can change | Can change |
+
+U-Boot calculates the Ethernet MAC address from the SoC ID.
+The address starts with `02:`.
+The Wi-Fi driver reads the MAC address from the Wi-Fi chip.
+If the chip has no address, the driver uses `00:33:33:33:33:33`.
+Two boxes with that address cannot use the same network.
+These facts come from the source code. No test on the board is recorded.
+
+Check the addresses on the box.
+
+```bash
+ip -br link
+sudo dmesg | grep -iE 'mac address|efuse mac'
+```
+
 ## Status
 
 The board test used the edge image of release `h3_mxq_2026-11-03`.
