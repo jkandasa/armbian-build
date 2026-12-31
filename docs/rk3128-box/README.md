@@ -10,6 +10,48 @@ Read [analog-audio.md](analog-audio.md) for the open analog audio work.
 The factory eMMC dump supplies the pin, clock, and partition facts.
 The running board confirms the SoC, the memory size, Ethernet, Wi-Fi, HDMI, and the eMMC boot.
 
+## Overview
+
+| Part                    | Value                                                      |
+| ----------------------- | ---------------------------------------------------------- |
+| SoC                     | Rockchip RK3128                                            |
+| CPU                     | 4x Cortex-A7, 32-bit, 216 MHz to 1.2 GHz                   |
+| GPU                     | Mali-400 MP2, 200 to 480 MHz                               |
+| RAM                     | 1 GiB LPDDR2, 300 MHz                                      |
+| Storage                 | 4 GB eMMC, 8 bits, 50 MHz high-speed                       |
+| SD card                 | One slot, 4 bits                                           |
+| Ethernet                | 100 Mbit/s, TI DP83848 PHY                                 |
+| Wi-Fi                   | iComm SSV6158, 2.4 GHz, 802.11n, SDIO                      |
+| Video and sound outputs | HDMI, S/PDIF. The AV jack is not supported.                |
+| Other                   | One USB host port, one USB OTG port, IR receiver, two LEDs |
+| Kernel                  | `current` 6.18, `edge` 7.3                                 |
+
+See [soc.md](soc.md) for the details.
+
+## MAC address
+
+| Action                           | Ethernet   | Wi-Fi      |
+| -------------------------------- | ---------- | ---------- |
+| Kernel upgrade                   | No change  | No change  |
+| Move from SD card to eMMC        | No change  | No change  |
+| New installation of this image   | Changes    | No change  |
+| Change to or from a different OS | Can change | Can change |
+
+The board has no Ethernet MAC address that Linux can read.
+`systemd` calculates the address from `/etc/machine-id`.
+Each new installation has a new `/etc/machine-id`.
+The Wi-Fi driver reads the MAC address from the Wi-Fi chip.
+If the chip has no address, the driver uses `00:33:33:33:33:33`.
+Two boxes with that address cannot use the same network.
+These facts come from the source code. No test on the board is recorded.
+
+Check the addresses on the box.
+
+```bash
+ip -br link
+sudo dmesg | grep -iE 'mac address|efuse mac'
+```
+
 ## Status
 
 | Function              | Status                                              |
