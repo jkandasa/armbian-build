@@ -33,6 +33,30 @@ This directory records the facts and the Armbian changes for the TV box with PCB
 
 See [soc.md](soc.md) for the limits in the data sheets.
 
+## MAC address
+
+| Action                           | Ethernet   | Wi-Fi      |
+| -------------------------------- | ---------- | ---------- |
+| Kernel upgrade                   | No change  | No change  |
+| Move from card to eMMC           | No change  | No change  |
+| New installation of this image   | Changes    | No change  |
+| Change to or from a different OS | Can change | Can change |
+
+The board has no Ethernet MAC address that Linux can read.
+`systemd` calculates the address from `/etc/machine-id`.
+Each new installation has a new `/etc/machine-id`.
+The Wi-Fi driver reads the MAC address from the Wi-Fi chip.
+If the chip has no address, the driver makes a random address at each start.
+The kernel log shows a random Ethernet address at each start. `systemd` replaces that address.
+These facts come from the source code and one boot log.
+
+Check the addresses on the box.
+
+```bash
+ip -br link
+sudo dmesg | grep -iE 'mac address|efuse mac'
+```
+
 ## Names
 
 This board can have different names.
