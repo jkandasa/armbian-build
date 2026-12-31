@@ -25,6 +25,48 @@ Many boxes use the name MXQ Pro.
 These boxes use different SoCs.
 Check that the SoC is an S905L before you use this image.
 
+## Overview
+
+| Part                    | Value                                             |
+| ----------------------- | ------------------------------------------------- |
+| SoC                     | Amlogic S905L                                     |
+| CPU                     | 4x Cortex-A53, 64-bit, 1.2 GHz                    |
+| GPU                     | Mali-450, 3 pixel processors                      |
+| RAM                     | 1 GiB LPDDR3, 792 MHz                             |
+| Storage                 | 8 GB eMMC, 7.13 GiB usable, 8 bits, DDR at 50 MHz |
+| SD card                 | One slot, 4 bits                                  |
+| Ethernet                | 100 Mbit/s, internal PHY                          |
+| Wi-Fi                   | iComm SV6051P, 2.4 GHz, SDIO                      |
+| Bluetooth               | None                                              |
+| Video and sound outputs | HDMI, AV jack                                     |
+| Other                   | USB, IR receiver, two LEDs, button                |
+| Kernel                  | `oldlts` 6.18, `current` 7.3, `edge` 7.4          |
+
+See [soc.md](soc.md) for the details.
+
+## MAC address
+
+| Action                           | Ethernet   | Wi-Fi      |
+| -------------------------------- | ---------- | ---------- |
+| Kernel upgrade                   | No change  | No change  |
+| Move from SD card to eMMC        | No change  | No change  |
+| New installation of this image   | Changes    | No change  |
+| Change to or from a different OS | Can change | Can change |
+
+The first boot sets a random Ethernet MAC address in `/etc/netplan/20-eth-fixed-mac.yaml`.
+Images with NetworkManager do not have that file.
+They use the address from U-Boot, which does not change.
+The Wi-Fi driver reads the MAC address from the Wi-Fi chip.
+If the chip has no address, the driver makes a random address.
+These facts come from the source code. No test on the board is recorded.
+
+Check the addresses on the box.
+
+```bash
+ip -br link
+sudo dmesg | grep -iE 'mac address|efuse mac'
+```
+
 ## Status
 
 No test of this build on the board is complete.
